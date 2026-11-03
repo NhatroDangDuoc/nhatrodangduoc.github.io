@@ -2846,6 +2846,20 @@ async function expireAuthSession() {
   await handleLogout(true);
 }
 
+function classifyLoginError(error) {
+  const message = String(error?.message || '');
+  if (error?.name === 'AuthRetryableFetchError' || error?.name === 'AbortError'
+      || error?.status === 0 || Number(error?.status) >= 500
+      || /failed to fetch|fetch failed|load failed|network|timeout|timed out/i.test(message)) {
+    return 'network';
+  }
+  if (error?.code === 'invalid_credentials' || /invalid login credentials/i.test(message)
+      || Number(error?.status) === 400 || Number(error?.status) === 401) {
+    return 'bad_credentials';
+  }
+  return 'unknown';
+}
+
 async function handleLogin() {
   const email = AUTH_EMAIL;
   const pw = document.getElementById('loginPassword').value.trim();
@@ -2864,7 +2878,12 @@ async function handleLogin() {
     markAuthSessionStart();
     showApp();
   } catch (e) {
-    errEl.textContent = 'Sai mật khẩu.';
+    const errorType = classifyLoginError(e);
+    errEl.textContent = errorType === 'bad_credentials'
+      ? 'Sai mật khẩu.'
+      : errorType === 'network'
+        ? 'Không kết nối được máy chủ (mất mạng hoặc dịch vụ đang tạm lỗi). Chưa chắc là sai mật khẩu - thử lại sau ít phút.'
+        : 'Không đăng nhập được (lỗi hệ thống). Thử lại; nếu vẫn lỗi hãy báo người hỗ trợ.';
     errEl.style.display = 'block';
   }
 }
@@ -2911,7 +2930,12 @@ async function showApp() {
   initTheme();
   scheduleAuthAutoLogout();
   startSidebarStatusTicker();
-  await loadAllData(true);
+  try {
+    await loadAllData(true);
+  } catch (error) {
+    toast('Không tải được dữ liệu ứng dụng: ' + (error?.message || 'Không rõ nguyên nhân') + '. Tải lại trang (F5) để thử lại.', 'error');
+    return;
+  }
   initBillingMonths();
   initPeriodPickers();
   updatePeriodLabels();
@@ -2940,13 +2964,18 @@ async function loadAllData(force = false) {
     sb.from('tenants').select('*').eq('is_active', true),
     sb.from('settings').select('*').limit(1)
   ]);
+  for (const [name, result] of [['rooms', roomsRes], ['tenants', tenantsRes], ['settings', settingsListRes]]) {
+    if (result.error) throw new Error(`Không tải được dữ liệu (${name}): ${result.error.message}`);
+  }
+  let settings = (settingsListRes.data && settingsListRes.data[0]) || {};
+  if (!(settingsListRes.data || []).length) {
+    const { data: created, error } = await sb.from('settings').insert({}).select().single();
+    if (error) throw new Error('Không tạo được settings mặc định: ' + error.message);
+    settings = created || {};
+  }
   appData.rooms = roomsRes.data || [];
   appData.tenants = tenantsRes.data || [];
-  appData.settings = (settingsListRes.data && settingsListRes.data[0]) || {};
-  if (!appData.settings?.id) {
-    const { data: created } = await sb.from('settings').insert({}).select().single();
-    appData.settings = created || {};
-  }
+  appData.settings = settings;
   const occRes = await sb.from('room_occupants').select('*').eq('is_active', true);
   appData.occupants = occRes.error ? [] : (occRes.data || []);
   return appData;
@@ -4303,17 +4332,19 @@ function getPaidLockMessage(room, month, actionText = 'chỉnh sửa dữ liệu
 
 async function isRoomMonthPaidLocked(roomId, month) {
   if (!roomId || !month) return false;
-  const { data, error } = await sb.from('monthly_bills')
-    .select('id')
-    .eq('room_id', roomId)
-    .eq('billing_month', month)
-    .eq('status', 'paid')
-    .limit(1);
-  if (error) {
-    console.warn('isRoomMonthPaidLocked:', error.message);
-    return false;
+  try {
+    const { data, error } = await sb.from('monthly_bills')
+      .select('id')
+      .eq('room_id', roomId)
+      .eq('billing_month', month)
+      .eq('status', 'paid')
+      .limit(1);
+    if (error) throw error;
+    return !!(data || []).length;
+  } catch (error) {
+    console.warn('isRoomMonthPaidLocked:', error?.message || 'Không rõ lỗi');
+    return null;
   }
-  return !!(data || []).length;
 }
 
 async function assertRoomMonthEditable(roomId, month, actionText = 'chỉnh sửa dữ liệu') {
@@ -4322,8 +4353,12 @@ async function assertRoomMonthEditable(roomId, month, actionText = 'chỉnh sử
     return false;
   }
   const locked = await isRoomMonthPaidLocked(roomId, month);
-  if (!locked) return true;
+  if (locked === false) return true;
   const room = appData.rooms.find(item => item.id === roomId) || null;
+  if (locked === null) {
+    toast(`Chưa kiểm tra được trạng thái PAID của Phòng ${room?.room_number || '?'} vì lỗi kết nối. Chưa lưu gì. Thử lại sau.`, 'error');
+    return false;
+  }
   toast(getPaidLockMessage(room, month, actionText), 'warning');
   return false;
 }
@@ -11424,7 +11459,10 @@ async function renderBillImageAsset(roomId, tenantId, month) {
     if (blob) {
       const f = new File([blob], `bill_${tenantId}_${month}.jpg`, { type: 'image/jpeg' });
       const pth = await uploadFile('nhatro-docs', exportPath, f);
-      const updateRes = await sb.from('monthly_bills').update({ status: 'billed', generated_bill_image_url: pth || null }).eq('tenant_id', tenantId).eq('billing_month', month);
+      let updateRes = await sb.from('monthly_bills').update({ status: 'billed' }).eq('tenant_id', tenantId).eq('billing_month', month).neq('status', 'paid');
+      if (!updateRes.error) {
+        updateRes = await sb.from('monthly_bills').update({ generated_bill_image_url: pth || null }).eq('tenant_id', tenantId).eq('billing_month', month);
+      }
       if (updateRes.error) {
         await removeStorageFiles([pth], { silent: true });
         throw new Error('Không lưu được bill ảnh vào DB: ' + updateRes.error.message);
@@ -13103,6 +13141,13 @@ async function getCheckoutPaidLockState(roomId, checkoutDate) {
   const billingMonth = `${String(checkoutDate).slice(0, 7)}-01`;
   const locked = await isRoomMonthPaidLocked(roomId, billingMonth);
   const room = appData.rooms.find(item => item.id === roomId) || null;
+  if (locked === null) {
+    return {
+      locked: true,
+      month: billingMonth,
+      message: `Chưa kiểm tra được trạng thái PAID của Phòng ${room?.room_number || '?'} vì lỗi kết nối. Chưa lưu gì. Thử lại sau.`
+    };
+  }
   return {
     locked,
     month: billingMonth,
