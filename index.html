@@ -1272,6 +1272,8 @@ body.mobile-app .save-float{bottom:96px;right:16px}
 .evn-batch-success{color:var(--success)}
 .evn-batch-warning{color:var(--warning)}
 .evn-batch-error{color:var(--danger)}
+.evn-batch-ocr-tools{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px}
+.evn-batch-ocr-detail{font-size:12px;color:var(--text2);margin:0 0 6px;overflow-wrap:anywhere}
 .evn-batch-ack{display:flex;align-items:flex-start;gap:8px;min-height:44px;padding:8px 0;color:var(--text);font-size:13px;line-height:1.5}
 .evn-batch-ack[hidden]{display:none}
 .evn-batch-ack input{width:20px;height:20px;margin-top:1px;flex:none;accent-color:var(--gold)}
@@ -10646,11 +10648,11 @@ function previewBillingEvnSelection(roomId) {
   el.innerHTML = `<div class="file-current-preview"><img src="${localUrl}" alt="Bill EVN" style="width:84px;height:84px;object-fit:cover;border-radius:12px;border:1px solid var(--border)"><div class="file-current-meta"><div class="file-current-name">${esc(file.name || 'Bill EVN vừa chọn')}</div><div class="file-current-sub">File vừa chọn, bấm Lưu bill để ghi vào database.</div></div></div>`;
 }
 
-// EVN_BATCH_START - no OCR; all writes stay in saveBillRoom.
+// EVN_BATCH_START - OCR only fills form drafts; all writes stay in saveBillRoom.
 const EVN_BATCH_MAX_FILES = 20;
 const EVN_BATCH_AMOUNT_MIN = 50000;
 const EVN_BATCH_AMOUNT_MAX = 5000000;
-const evnBatchState = { month: '', rows: [], nextId: 1, open: false, busy: false, notice: '', hasRun: false };
+const evnBatchState = { month: '', rows: [], nextId: 1, open: false, busy: false, notice: '', hasRun: false, ocrJob: null };
 
 function parseEvnBatchMoney(raw) {
   const text = String(raw ?? '').trim();
@@ -10662,6 +10664,253 @@ function parseEvnBatchMoney(raw) {
   const amount = Number(numberText.replace(/[.,\s]/g, ''));
   if (!Number.isSafeInteger(amount) || amount < 0) return { valid: false, message: 'Tiền điện vượt giới hạn số an toàn.' };
   return { valid: true, keep: false, amount, warning: amount < EVN_BATCH_AMOUNT_MIN || amount > EVN_BATCH_AMOUNT_MAX };
+}
+
+// EVN_OCR_PARSE_START
+function foldEvnOcrText(value) {
+  return value.normalize('NFD').replace(/\p{M}/gu, '').replace(/[đĐ]/g, 'd').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function normalizeEvnOcrCode(value) {
+  const code = String(value ?? '').toUpperCase().replace(/\s/g, '');
+  return /^[A-Z0-9]{6,24}$/.test(code) && (code.match(/\d/g) || []).length >= 4 ? code : '';
+}
+
+function parseEvnOcrCycle(value) {
+  const monthOnly = value.match(/^(?:thang\s+)?(\d{1,2})\s*[/-]\s*(20\d{2})$/);
+  if (monthOnly && +monthOnly[1] >= 1 && +monthOnly[1] <= 12) return `${monthOnly[2]}-${monthOnly[1].padStart(2, '0')}-01`;
+  const datePattern = '(?:\\d{1,2}[./-]\\d{1,2}[./-]20\\d{2}|20\\d{2}-\\d{1,2}-\\d{1,2})';
+  const range = value.match(new RegExp(`^(?:tu\\s+)?(${datePattern})(?:\\s*(?:-|–|—|den|to)\\s*(${datePattern}))?$`));
+  if (!range) return '';
+  const toDate = text => {
+    const parts = text.split(/[./-]/).map(Number);
+    const [y, m, d] = parts[0] >= 2000 ? parts : parts.reverse();
+    const date = new Date(Date.UTC(y, m - 1, d));
+    return date.getUTCMonth() === m - 1 && date.getUTCDate() === d ? date : null;
+  };
+  const from = toDate(range[1]);
+  const to = toDate(range[2] || range[1]);
+  if (!from || !to || to < from || to - from > 45 * 86400000) return '';
+  return `${to.toISOString().slice(0, 7)}-01`;
+}
+
+function parseEvnOcrText(text) {
+  const lines = String(text || '').split(/\r?\n/).map(foldEvnOcrText).filter(Boolean);
+  const labels = {
+    code: /^(?:ma (?:khach hang|kh|hop dong)|(?:customer|contract) (?:code|id|no|number))\b\s*[.:：|]?\s*/,
+    amount: /^(?:so tien(?: (?:can |da )?thanh toan)?|tien (?:dien|thanh toan)|(?:bill|payment) amount|amount(?: paid| due| payable)?)\b\s*[:：|]?\s*/,
+    cycleStart: /^(?:ky (?:cuoc|thanh toan dien|hoa don|tien dien)|billing period|bill period)\b\s*[:：|]?\s*/
+  };
+  const fields = { code: new Set(), amount: new Set(), cycleStart: new Set() };
+  lines.forEach((line, index) => {
+    for (const [field, label] of Object.entries(labels)) {
+      if (!label.test(line)) continue;
+      const value = line.replace(label, '') || lines[index + 1] || '';
+      if (field === 'code') {
+        const code = normalizeEvnOcrCode(value);
+        if (code) fields.code.add(code);
+      } else if (field === 'amount') {
+        const parsed = parseEvnBatchMoney(value.replace(/\s*(?:₫|d|vnd)\s*$/i, ''));
+        if (parsed.valid && !parsed.keep) fields.amount.add(parsed.amount);
+      } else {
+        const cycle = parseEvnOcrCycle(value);
+        if (cycle) fields.cycleStart.add(cycle);
+      }
+    }
+  });
+  return {
+    code: fields.code.size === 1 ? [...fields.code][0] : '',
+    amount: fields.amount.size === 1 ? [...fields.amount][0] : null,
+    cycleStart: fields.cycleStart.size === 1 ? [...fields.cycleStart][0] : '',
+    conflicts: Object.keys(fields).filter(field => fields[field].size > 1)
+  };
+}
+// EVN_OCR_PARSE_END
+
+function mergeEvnOcrReadings(readings) {
+  const result = { code: '', amount: null, cycleStart: '', conflicts: [] };
+  for (const field of ['code', 'amount', 'cycleStart']) {
+    const values = new Set(readings.map(reading => reading[field]).filter(value => value !== '' && value != null));
+    if (values.size > 1 || readings.some(reading => reading.conflicts.includes(field))) result.conflicts.push(field);
+    else if (values.size === 1) result[field] = [...values][0];
+  }
+  return result;
+}
+
+function getEvnOcrLayoutText(blocks) {
+  const lines = (blocks || []).flatMap(block => (block.paragraphs || []).flatMap(paragraph => paragraph.lines || []));
+  const mid = line => (line.bbox.y0 + line.bbox.y1) / 2;
+  const rows = [];
+  lines.filter(line => line.bbox && line.text).sort((a, b) => mid(a) - mid(b)).forEach(line => {
+    const last = rows.at(-1);
+    const close = last && Math.abs(mid(last[0]) - mid(line)) <= Math.min(last[0].bbox.y1 - last[0].bbox.y0, line.bbox.y1 - line.bbox.y0) * .55;
+    if (close) last.push(line);
+    else rows.push([line]);
+  });
+  return rows.map(row => row.sort((a, b) => a.bbox.x0 - b.bbox.x0).map(line => line.text.trim()).join(' ')).join('\n');
+}
+
+function matchEvnOcrRoom(code, rooms, eligible) {
+  if (!code) return { note: 'Chưa đọc rõ mã khách hàng.' };
+  const matches = rooms.filter(room => normalizeEvnOcrCode(room.electricity_customer_code) === code);
+  if (!matches.length) return { note: 'Mã không khớp cấu hình phòng.' };
+  if (matches.length > 1) return { note: 'Mã bị trùng trong cấu hình phòng.' };
+  const ctx = eligible.find(item => item.room.id === matches[0].id);
+  if (!ctx) return { note: `Phòng ${matches[0].room_number} không sửa được trong kỳ.`, roomId: matches[0].id };
+  const historicalTenant = ctx.tenant.persisted_tenant_id;
+  if (ctx.monthRow?.has_turnover || (ctx.activeTenant?.id && ctx.activeTenant.id !== historicalTenant)) {
+    return { note: `Phòng ${ctx.room.room_number} có biến động khách. Chọn phòng sau khi đối chiếu.`, roomId: ctx.room.id };
+  }
+  return { ctx, roomId: ctx.room.id, note: '' };
+}
+
+function applyEvnOcrDraft(row, result, month) {
+  const match = matchEvnOcrRoom(result.code, appData.rooms, getEvnBatchRooms(month).eligible);
+  const problems = [];
+  if (match.note) problems.push(match.note);
+  if (result.conflicts.length) problems.push('Có dữ kiện đọc được không thống nhất.');
+  if (result.amount == null) problems.push('Chưa đọc rõ số tiền.');
+  const cycleWarning = !result.cycleStart ? 'Chưa đọc rõ kỳ cước.' : result.cycleStart !== month ? `Kỳ cước ${getPeriodMonthTitle(result.cycleStart)} khác kỳ đang chọn.` : '';
+  if (cycleWarning) problems.push(cycleWarning);
+  row.ocr = { ...result, roomId: match.roomId || '', check: !!(cycleWarning || result.conflicts.length || (match.roomId && !match.ctx)), note: problems.join(' ') };
+  row.ackOcr = false;
+  if (!row.roomId && match.ctx && !cycleWarning) {
+    row.roomId = match.ctx.room.id;
+    row.tenantId = match.ctx.tenant.persisted_tenant_id;
+    row.reviewed = false;
+  }
+  if (!String(row.amountInput ?? '').trim() && result.amount != null) row.amountInput = String(result.amount);
+}
+
+function evnOcrNeedsReview(row) {
+  return !!(row.ocr && (row.ocr.check || (row.ocr.roomId && row.roomId && row.ocr.roomId !== row.roomId)));
+}
+
+function getPendingEvnOcrRows() {
+  return evnBatchState.rows.filter(row => row.file && row.imageState === 'ready' && row.phase !== 'saved' && !row.checkpoint
+    && (!row.roomId || !String(row.amountInput ?? '').trim()));
+}
+
+let evnOcrLibraryPromise;
+function loadEvnOcrLibrary() {
+  if (evnOcrLibraryPromise) return evnOcrLibraryPromise;
+  evnOcrLibraryPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    const finish = () => { clearTimeout(timer); script.remove(); };
+    const fail = () => { finish(); reject(new Error('Không tải được bộ đọc ảnh.')); };
+    const timer = setTimeout(fail, 15000);
+    script.src = new URL('assets/evn-ocr/tesseract.min.js', location.href).href;
+    script.onload = () => {
+      if (!window.Tesseract?.createWorker) { fail(); return; }
+      finish();
+      resolve(window.Tesseract);
+    };
+    script.onerror = fail;
+    document.head.appendChild(script);
+  }).catch(error => { evnOcrLibraryPromise = null; throw error; });
+  return evnOcrLibraryPromise;
+}
+
+async function makeEvnOcrCanvas(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const image = await new Promise((resolve, reject) => {
+      const element = new Image();
+      element.onload = () => resolve(element);
+      element.onerror = reject;
+      element.src = url;
+    });
+    const width = image.naturalWidth;
+    const height = image.naturalHeight;
+    const ratio = Math.min(1, 2600 / Math.max(width, height), Math.sqrt(3500000 / (width * height)));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(width * ratio));
+    canvas.height = Math.max(1, Math.round(height * ratio));
+    const ctx = canvas.getContext('2d', { alpha: false });
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+    return canvas;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function runEvnBatchOcr() {
+  const month = evnBatchState.month;
+  if (evnBatchState.busy || evnBatchState.ocrJob || month !== getSelectedBillingCycleStart() || !canEditBillingCycle(month)) return;
+  const rows = getPendingEvnOcrRows();
+  if (!rows.length) return;
+  let abort;
+  const cancelled = new Promise((_, reject) => { abort = () => reject(new Error('Đã dừng đọc ảnh.')); });
+  const job = { abort, stopped: false, message: 'Đang tải bộ đọc ảnh…' };
+  evnBatchState.ocrJob = job;
+  evnBatchState.ocrNotice = '';
+  const stillSameMonth = () => evnBatchState.month === month && getSelectedBillingCycleStart() === month && canEditBillingCycle(month);
+  const waitFor = (promise, ms = 30000) => {
+    let timer;
+    const limit = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Đọc ảnh quá thời gian.')), ms); });
+    return Promise.race([promise, cancelled, limit]).finally(() => clearTimeout(timer));
+  };
+  let worker;
+  let completed = 0;
+  try {
+    renderEvnBatch();
+    const engine = await waitFor(loadEvnOcrLibrary());
+    const base = new URL('assets/evn-ocr/', location.href).href;
+    worker = await waitFor(engine.createWorker(['vie', 'eng'], 1, {
+      corePath: base, workerPath: `${base}worker.min.js`, langPath: base, workerBlobURL: false, errorHandler: () => {}
+    }).then(instance => {
+      if (evnBatchState.ocrJob !== job || job.stopped) instance.terminate().catch(() => {});
+      return instance;
+    }), 45000);
+    for (const row of rows) {
+      if (!stillSameMonth()) throw new Error('Đã đổi kỳ. Không điền kết quả sang kỳ khác.');
+      job.message = `Đang đọc ảnh ${completed + 1}/${rows.length}…`;
+      refreshEvnBatchFeedback();
+      let canvas;
+      try {
+        canvas = await waitFor(makeEvnOcrCanvas(row.file), 15000);
+      } catch (error) {
+        if (job.stopped || !stillSameMonth()) throw error;
+        row.ocr = { note: 'Không đọc được ảnh này. Hãy nhập tay hoặc chọn ảnh khác.' };
+        completed++;
+        continue;
+      }
+      try {
+        const readings = [];
+        for (const mode of ['3', '11']) {
+          await waitFor(worker.setParameters({ tessedit_pageseg_mode: mode, preserve_interword_spaces: '1' }));
+          const { data } = await waitFor(worker.recognize(canvas, {}, { text: true, blocks: true }));
+          if (data.confidence >= 65) readings.push(parseEvnOcrText(data.text), parseEvnOcrText(getEvnOcrLayoutText(data.blocks)));
+          const parsed = mergeEvnOcrReadings(readings);
+          if (parsed.code && parsed.amount != null && parsed.cycleStart && !parsed.conflicts.length) break;
+        }
+        if (!stillSameMonth()) throw new Error('Đã đổi kỳ. Không điền kết quả sang kỳ khác.');
+        applyEvnOcrDraft(row, mergeEvnOcrReadings(readings), month);
+        completed++;
+      } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+    }
+    const assigned = rows.filter(row => row.roomId && String(row.amountInput ?? '').trim() && !evnOcrNeedsReview(row)).length;
+    evnBatchState.ocrNotice = `Đã đọc ${completed}/${rows.length} ảnh. ${assigned} ảnh có phòng và tiền; kiểm tra trước khi lưu.`;
+  } catch (error) {
+    evnBatchState.ocrNotice = `${error?.message || 'Không đọc được ảnh.'} Đã xử lý ${completed}/${rows.length} ảnh; có thể nhập tay các dòng còn thiếu.`;
+  } finally {
+    job.stopped = true;
+    if (worker) await worker.terminate().catch(() => {});
+    evnBatchState.ocrJob = null;
+    renderEvnBatch();
+  }
+}
+
+function cancelEvnBatchOcr() {
+  const job = evnBatchState.ocrJob;
+  if (!job || job.stopped) return;
+  job.stopped = true;
+  job.abort();
 }
 
 function getEvnBatchRooms(month, contexts = Object.values(window._billingMonthContextMap || {})) {
@@ -10703,6 +10952,8 @@ function validateEvnBatchRow(row, rows = evnBatchState.rows, month = evnBatchSta
   else if (row.tenantId !== ctx.tenant.persisted_tenant_id) errors.push('Hồ sơ khách đã đổi, chọn lại phòng.');
   if (row.roomId && rows.some(item => item !== row && item.roomId === row.roomId)) errors.push('Hai ảnh đang chọn cùng một phòng. Bỏ một ảnh hoặc đổi phòng.');
   if (!parsed.valid) errors.push(parsed.message);
+  if (row.ocr && parsed.keep) errors.push('Nhập số tiền điện cho ảnh đã đọc.');
+  if (evnOcrNeedsReview(row) && !row.ackOcr) errors.push('Cần đối chiếu lại kết quả đọc ảnh.');
   if (parsed.valid && (!Number.isSafeInteger(amount) || amount < 0)) errors.push('Tiền điện đang lưu không hợp lệ, kiểm tra lại phòng này.');
   if (oldUrl && row.ackImage !== oldUrl) errors.push('Cần xác nhận thay ảnh cũ.');
   if (needsAmount && row.ackAmount !== amount) errors.push('Cần xác nhận tiền điện ngoài ngưỡng.');
@@ -10762,7 +11013,7 @@ function setEvnBatchOpen(open) {
 }
 
 function addEvnBatchFiles(files) {
-  if (evnBatchState.busy) return;
+  if (evnBatchState.busy || evnBatchState.ocrJob) return;
   const month = getSelectedBillingCycleStart();
   if (!canEditBillingCycle(month)) return;
   if (evnBatchState.rows.length && evnBatchState.month !== month) {
@@ -10779,6 +11030,7 @@ function addEvnBatchFiles(files) {
   evnBatchState.month = month;
   evnBatchState.open = true;
   evnBatchState.notice = '';
+  evnBatchState.ocrNotice = '';
   incoming.forEach(file => {
     const isImage = file.type ? /^image\//i.test(file.type) : /\.(?:jpe?g|png|gif|webp|avif|bmp|heic|heif|svg)$/i.test(file.name);
     evnBatchState.rows.push({
@@ -10793,13 +11045,14 @@ function addEvnBatchFiles(files) {
 
 function updateEvnBatchRow(id, field, value) {
   const row = evnBatchState.rows.find(item => item.id === id);
-  if (!row || evnBatchState.busy || row.phase === 'saved' || row.checkpoint) return;
+  if (!row || evnBatchState.busy || evnBatchState.ocrJob || row.phase === 'saved' || row.checkpoint) return;
   if (field === 'roomId') {
     row.roomId = value;
     row.tenantId = window._billingMonthContextMap?.[value]?.tenant?.persisted_tenant_id || '';
     row.reviewed = false;
     row.ackImage = '';
     row.ackAmount = null;
+    row.ackOcr = false;
   } else if (field === 'amountInput') {
     row.amountInput = value;
     row.ackAmount = null;
@@ -10807,6 +11060,8 @@ function updateEvnBatchRow(id, field, value) {
     row.ackImage = value ? validateEvnBatchRow(row).oldUrl : '';
   } else if (field === 'ackAmount') {
     row.ackAmount = value ? validateEvnBatchRow(row).amount : null;
+  } else if (field === 'ackOcr') {
+    row.ackOcr = !!value;
   } else return;
   row.phase = 'ready';
   row.message = '';
@@ -10814,7 +11069,7 @@ function updateEvnBatchRow(id, field, value) {
 }
 
 function removeEvnBatchRow(id) {
-  if (evnBatchState.busy) return;
+  if (evnBatchState.busy || evnBatchState.ocrJob) return;
   const row = evnBatchState.rows.find(item => item.id === id);
   if (!row) return;
   if (row.checkpoint && !confirm('Chưa chắc phòng này đã lưu. Kiểm tra lại form phòng trước khi bỏ ảnh. Vẫn bỏ ảnh?')) return;
@@ -10824,12 +11079,13 @@ function removeEvnBatchRow(id) {
 }
 
 function clearEvnBatch() {
-  if (evnBatchState.busy) return;
+  if (evnBatchState.busy || evnBatchState.ocrJob) return;
   if (evnBatchState.rows.length && !confirm('Bỏ lượt ảnh đang chọn? Dữ liệu đã lưu của các phòng vẫn giữ nguyên.')) return;
   evnBatchState.rows.forEach(releaseEvnBatchPreview);
   evnBatchState.rows = [];
   evnBatchState.month = getSelectedBillingCycleStart();
   evnBatchState.notice = '';
+  evnBatchState.ocrNotice = '';
   evnBatchState.hasRun = false;
   renderEvnBatch();
 }
@@ -10845,6 +11101,7 @@ function getEvnBatchFeedback(row, validation) {
 
 function refreshEvnBatchFeedback() {
   const sameMonth = !evnBatchState.month || evnBatchState.month === getSelectedBillingCycleStart();
+  const ocrRunning = !!evnBatchState.ocrJob;
   let ready = 0;
   let retry = 0;
   evnBatchState.rows.forEach(row => {
@@ -10853,8 +11110,8 @@ function refreshEvnBatchFeedback() {
     const element = document.getElementById(`evnBatchMessage-${row.id}`);
     if (element) { element.textContent = feedback.text; element.className = `evn-batch-message evn-batch-${feedback.kind}`; }
     const saved = row.phase === 'saved';
-    const frozen = evnBatchState.busy || saved || !!row.checkpoint;
-    ['Room', 'Amount', 'Replace', 'AmountAck'].forEach(part => {
+    const frozen = evnBatchState.busy || ocrRunning || saved || !!row.checkpoint;
+    ['Room', 'Amount', 'Replace', 'AmountAck', 'OcrAck'].forEach(part => {
       const input = document.getElementById(`evnBatch${part}-${row.id}`);
       if (input) input.disabled = frozen;
     });
@@ -10870,16 +11127,24 @@ function refreshEvnBatchFeedback() {
     if (replaceInput) replaceInput.checked = !!validation.oldUrl && row.ackImage === validation.oldUrl;
     const amountInput = document.getElementById(`evnBatchAmountAck-${row.id}`);
     if (amountInput) amountInput.checked = row.ackAmount === validation.amount;
+    const ocrLabel = document.getElementById(`evnBatchOcrLabel-${row.id}`);
+    if (ocrLabel) ocrLabel.hidden = saved || !evnOcrNeedsReview(row);
+    const ocrAck = document.getElementById(`evnBatchOcrAck-${row.id}`);
+    if (ocrAck) ocrAck.checked = !!row.ackOcr;
     if (!saved && row.phase !== 'saving' && !validation.errors.length && !row.checkpoint) ready++;
     if ((row.phase === 'error' && !validation.errors.length) || row.phase === 'uncertain') retry++;
   });
   const save = document.getElementById('evnBatchSave');
   if (save) {
     save.textContent = evnBatchState.busy ? 'Đang lưu...' : `Xác nhận và lưu ${ready} phòng`;
-    save.disabled = evnBatchState.busy || !sameMonth || !ready;
+    save.disabled = evnBatchState.busy || ocrRunning || !sameMonth || !ready;
   }
   const retryButton = document.getElementById('evnBatchRetry');
-  if (retryButton) { retryButton.hidden = !retry; retryButton.disabled = evnBatchState.busy || !sameMonth; }
+  if (retryButton) { retryButton.hidden = !retry; retryButton.disabled = evnBatchState.busy || ocrRunning || !sameMonth; }
+  const read = document.getElementById('evnBatchOcrRead');
+  if (read) read.disabled = ocrRunning || evnBatchState.busy || !sameMonth || !getPendingEvnOcrRows().length;
+  const ocrNotice = document.getElementById('evnBatchOcrNotice');
+  if (ocrNotice) ocrNotice.textContent = evnBatchState.ocrJob?.message || evnBatchState.ocrNotice || '';
   const notice = document.getElementById('evnBatchNotice');
   if (notice) notice.textContent = evnBatchState.notice;
   const summary = document.getElementById('evnBatchSummary');
@@ -10897,6 +11162,7 @@ function renderEvnBatch() {
   const sameMonth = evnBatchState.month === month;
   const editable = !!month && canEditBillingCycle(month);
   const rooms = getEvnBatchRooms(month);
+  const frozen = evnBatchState.busy || !!evnBatchState.ocrJob;
   if (!sameMonth || !evnBatchState.open) evnBatchState.rows.forEach(releaseEvnBatchPreview);
   const rowsHtml = sameMonth && editable ? evnBatchState.rows.map(row => {
     const options = rooms.eligible.map(ctx => `<option value="${esc(ctx.room.id)}" ${row.roomId === ctx.room.id ? 'selected' : ''}>Phòng ${esc(ctx.room.room_number)}</option>`).join('');
@@ -10906,13 +11172,15 @@ function renderEvnBatch() {
     return `<div class="evn-batch-row">
       <div class="evn-batch-thumb"><img id="evnBatchImage-${row.id}" ${row.previewUrl ? `src="${esc(row.previewUrl)}"` : 'hidden'} alt="Ảnh EVN vừa chọn"></div>
       <div class="evn-batch-name">${esc(row.fileName)}</div>
-      <button class="evn-batch-remove" type="button" title="Bỏ ảnh" aria-label="Bỏ ảnh ${esc(row.fileName)}" onclick="removeEvnBatchRow(${row.id})" ${evnBatchState.busy ? 'disabled' : ''}>&times;</button>
+      <button class="evn-batch-remove" type="button" title="Bỏ ảnh" aria-label="Bỏ ảnh ${esc(row.fileName)}" onclick="removeEvnBatchRow(${row.id})" ${frozen ? 'disabled' : ''}>&times;</button>
       <div class="evn-batch-fields">
         <label class="evn-batch-field">Phòng<select class="form-input" id="evnBatchRoom-${row.id}" onchange="updateEvnBatchRow(${row.id},'roomId',this.value)"><option value="">Chọn phòng</option>${options}${unavailable}</select></label>
         <label class="evn-batch-field">Tiền điện (VNĐ)<input class="form-input" type="text" inputmode="numeric" id="evnBatchAmount-${row.id}" value="${esc(row.amountInput)}" placeholder="Giữ nguyên" oninput="updateEvnBatchRow(${row.id},'amountInput',this.value)"><span class="evn-batch-meta" id="evnBatchKeep-${row.id}"></span></label>
       </div>
       <div class="evn-batch-feedback">
         <div class="evn-batch-message" id="evnBatchMessage-${row.id}" role="status"></div>
+        ${row.ocr ? `<div class="evn-batch-ocr-detail">${esc([row.ocr.code, row.ocr.amount == null ? '' : fmt(row.ocr.amount), row.ocr.cycleStart ? getPeriodMonthTitle(row.ocr.cycleStart) : '', row.ocr.note].filter(Boolean).join(' · '))}</div>
+        <label class="evn-batch-ack" id="evnBatchOcrLabel-${row.id}" hidden><input type="checkbox" id="evnBatchOcrAck-${row.id}" onchange="updateEvnBatchRow(${row.id},'ackOcr',this.checked)"><span>Đã đối chiếu ảnh, phòng, tiền và kỳ.</span></label>` : ''}
         <label class="evn-batch-ack" id="evnBatchReplaceLabel-${row.id}" hidden><input type="checkbox" id="evnBatchReplace-${row.id}" onchange="updateEvnBatchRow(${row.id},'ackImage',this.checked)"><span>Đã có ảnh, lưu sẽ thay ảnh cũ. Đồng ý thay.</span></label>
         <label class="evn-batch-ack" id="evnBatchAmountLabel-${row.id}" hidden><input type="checkbox" id="evnBatchAmountAck-${row.id}" onchange="updateEvnBatchRow(${row.id},'ackAmount',this.checked)"><span id="evnBatchAmountText-${row.id}"></span></label>
       </div>
@@ -10923,7 +11191,11 @@ function renderEvnBatch() {
     <div class="evn-batch-body">
       <div class="evn-batch-meta">${esc(getPeriodMonthTitle(month))}</div>
       ${!editable ? '<p class="evn-batch-warning">Kỳ đang khóa, chưa thể chọn ảnh.</p>' : !sameMonth ? '<p class="evn-batch-warning">Kỳ đã đổi, chọn lại ảnh. Bỏ lượt cũ trước khi chọn ảnh cho kỳ này.</p>' : `
-        <label class="evn-batch-picker">Chọn ảnh EVN (tối đa ${EVN_BATCH_MAX_FILES})<input class="evn-batch-file" type="file" accept="image/*" multiple ${evnBatchState.busy ? 'disabled' : ''} onchange="addEvnBatchFiles(this.files);this.value=''"></label>
+        <label class="evn-batch-picker">Chọn ảnh EVN (tối đa ${EVN_BATCH_MAX_FILES})<input class="evn-batch-file" type="file" accept="image/*" multiple ${frozen ? 'disabled' : ''} onchange="addEvnBatchFiles(this.files);this.value=''"></label>
+        ${evnBatchState.rows.length ? `<div class="evn-batch-ocr-tools">
+          ${evnBatchState.ocrJob ? '<button class="btn btn-outline" type="button" onclick="cancelEvnBatchOcr()">Dừng đọc ảnh</button>' : '<button class="btn btn-primary" id="evnBatchOcrRead" type="button" onclick="runEvnBatchOcr()">Đọc mã và tiền từ ảnh</button>'}
+          <span class="evn-batch-meta" id="evnBatchOcrNotice" role="status"></span>
+        </div>` : ''}
         ${rooms.excluded.length ? `<p class="evn-batch-meta">Không chọn được: ${rooms.excluded.map(item => `${esc(item.label)} (${esc(item.reason)})`).join('; ')}.</p>` : ''}
         ${!rooms.eligible.length ? '<p class="evn-batch-warning">Không có phòng chưa thu tiền đủ điều kiện trong kỳ này.</p>' : ''}
       `}
@@ -10932,7 +11204,7 @@ function renderEvnBatch() {
       <p class="evn-batch-meta" id="evnBatchSummary" aria-live="polite"></p>
       <div class="evn-batch-actions">
         ${sameMonth && editable ? '<button class="btn btn-primary" type="button" id="evnBatchSave" onclick="saveEvnBatch(false)">Xác nhận và lưu</button><button class="btn btn-outline" type="button" id="evnBatchRetry" onclick="saveEvnBatch(true)" hidden>Thử lại các dòng lỗi</button>' : ''}
-        ${evnBatchState.rows.length ? `<button class="btn btn-outline" type="button" onclick="clearEvnBatch()" ${evnBatchState.busy ? 'disabled' : ''}>Bỏ lượt này</button>` : ''}
+        ${evnBatchState.rows.length ? `<button class="btn btn-outline" type="button" onclick="clearEvnBatch()" ${frozen ? 'disabled' : ''}>Bỏ lượt này</button>` : ''}
       </div>
     </div>
   </details>`;
@@ -11074,7 +11346,7 @@ async function saveEvnBatchRow(row, month, confirmedAmount) {
 }
 
 async function saveEvnBatch(retryOnly = false) {
-  if (evnBatchState.busy) return;
+  if (evnBatchState.busy || evnBatchState.ocrJob) return;
   if (Object.values(window.__busyActions || {}).some(Boolean)) {
     evnBatchState.notice = 'Có thao tác đang lưu. Chờ xong rồi thử lại.';
     refreshEvnBatchFeedback();
