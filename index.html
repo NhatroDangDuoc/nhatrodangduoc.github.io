@@ -1246,6 +1246,41 @@ body.mobile-app .save-float{bottom:96px;right:16px}
 ::-webkit-scrollbar-track{background:transparent}
 ::-webkit-scrollbar-thumb{background:#D1D5DB;border-radius:3px}
 ::-webkit-scrollbar-thumb:hover{background:#9CA3AF}
+/* EVN batch: isolated, mobile-first. */
+.evn-batch-panel{margin:0 0 18px;border:1px solid var(--border);border-radius:8px;background:var(--card);min-width:0}
+.evn-batch-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px;min-height:52px;cursor:pointer;font-size:15px;font-weight:750;list-style:none}
+.evn-batch-heading::-webkit-details-marker{display:none}
+.evn-batch-chevron{color:var(--text2);transition:transform .15s}
+.evn-batch-panel[open] .evn-batch-chevron{transform:rotate(180deg)}
+.evn-batch-body{padding:0 16px 16px;min-width:0}
+.evn-batch-picker{display:grid;gap:8px;font-size:13px;font-weight:600}
+.evn-batch-file{width:100%;min-width:0;min-height:44px;font-size:14px}
+.evn-batch-meta{margin:10px 0;font-size:12px;color:var(--text2);line-height:1.55;overflow-wrap:anywhere}
+.evn-batch-notice{margin:12px 0;font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+.evn-batch-list{display:grid;gap:12px;margin-top:12px;min-width:0}
+.evn-batch-row{display:grid;grid-template-columns:64px minmax(0,1fr) 44px;align-items:start;gap:12px;padding:12px;border:1px solid var(--border);border-radius:8px;min-width:0}
+.evn-batch-thumb{width:64px;height:80px;background:var(--surface-soft);border:1px solid var(--border);border-radius:6px;display:flex;align-items:center;justify-content:center;overflow:hidden}
+.evn-batch-thumb img{width:100%;height:100%;object-fit:contain}
+.evn-batch-thumb img[hidden]{display:none}
+.evn-batch-name{font-size:13px;font-weight:650;overflow-wrap:anywhere;min-width:0;line-height:1.5}
+.evn-batch-remove{width:44px;height:44px;padding:0;border:1px solid var(--border);border-radius:6px;background:var(--surface-soft);color:var(--text);font-size:23px;cursor:pointer}
+.evn-batch-fields{grid-column:1/-1;display:grid;gap:12px;min-width:0}
+.evn-batch-field{display:grid;gap:6px;font-size:13px;color:var(--text2);min-width:0}
+.evn-batch-field .form-input{width:100%;min-width:0;min-height:44px;font-size:16px;border-radius:6px}
+.evn-batch-feedback{grid-column:1/-1;min-width:0;line-height:1.5;font-size:13px;overflow-wrap:anywhere}
+.evn-batch-message{margin-bottom:6px}
+.evn-batch-success{color:var(--success)}
+.evn-batch-warning{color:var(--warning)}
+.evn-batch-error{color:var(--danger)}
+.evn-batch-ack{display:flex;align-items:flex-start;gap:8px;min-height:44px;padding:8px 0;color:var(--text);font-size:13px;line-height:1.5}
+.evn-batch-ack[hidden]{display:none}
+.evn-batch-ack input{width:20px;height:20px;margin-top:1px;flex:none;accent-color:var(--gold)}
+.evn-batch-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px}
+.evn-batch-actions .btn{justify-content:center;min-height:44px;border-radius:8px;white-space:normal;line-height:1.4;max-width:100%}
+.evn-batch-remove:disabled{opacity:.55;cursor:not-allowed}
+.evn-batch-heading:focus-visible,.evn-batch-remove:focus-visible{outline:2px solid var(--gold);outline-offset:3px}
+@media(min-width:900px){.evn-batch-row{grid-template-columns:64px minmax(120px,1fr) minmax(130px,.8fr) minmax(140px,.8fr) minmax(190px,1.3fr) 44px}.evn-batch-fields{display:contents}.evn-batch-remove{grid-column:6;grid-row:1}.evn-batch-feedback{grid-column:5;grid-row:1}.evn-batch-actions .btn{flex:none}}
+@media(max-width:430px){.evn-batch-body{padding:0 12px 12px}.evn-batch-heading{padding:14px 12px}.evn-batch-actions .btn{width:100%}}
 </style>
 </head>
 <body>
@@ -1508,6 +1543,7 @@ body.mobile-app .save-float{bottom:96px;right:16px}
       </div>
       <div class="page-content">
         <div id="billingSummary"></div>
+        <div id="billingEvnBatch"></div>
         <div id="billingContent"></div>
         <div id="billingCollectionPanel"></div>
       </div>
@@ -10610,6 +10646,499 @@ function previewBillingEvnSelection(roomId) {
   el.innerHTML = `<div class="file-current-preview"><img src="${localUrl}" alt="Bill EVN" style="width:84px;height:84px;object-fit:cover;border-radius:12px;border:1px solid var(--border)"><div class="file-current-meta"><div class="file-current-name">${esc(file.name || 'Bill EVN vừa chọn')}</div><div class="file-current-sub">File vừa chọn, bấm Lưu bill để ghi vào database.</div></div></div>`;
 }
 
+// EVN_BATCH_START - no OCR; all writes stay in saveBillRoom.
+const EVN_BATCH_MAX_FILES = 20;
+const EVN_BATCH_AMOUNT_MIN = 50000;
+const EVN_BATCH_AMOUNT_MAX = 5000000;
+const evnBatchState = { month: '', rows: [], nextId: 1, open: false, busy: false, notice: '', hasRun: false };
+
+function parseEvnBatchMoney(raw) {
+  const text = String(raw ?? '').trim();
+  if (!text) return { valid: true, keep: true, amount: null, warning: false };
+  const numberText = text.replace(/(?:đ|vnd)$/i, '').trim();
+  if (!/^(?:\d+|\d{1,3}(?:[.,\s]\d{3})+)$/.test(numberText)) {
+    return { valid: false, message: 'Tiền điện không hợp lệ. Dùng số nguyên, ví dụ 1.422.000.' };
+  }
+  const amount = Number(numberText.replace(/[.,\s]/g, ''));
+  if (!Number.isSafeInteger(amount) || amount < 0) return { valid: false, message: 'Tiền điện vượt giới hạn số an toàn.' };
+  return { valid: true, keep: false, amount, warning: amount < EVN_BATCH_AMOUNT_MIN || amount > EVN_BATCH_AMOUNT_MAX };
+}
+
+function getEvnBatchRooms(month, contexts = Object.values(window._billingMonthContextMap || {})) {
+  const eligible = [];
+  const excluded = [];
+  contexts.forEach(ctx => {
+    const label = `Phòng ${ctx.room.room_number}`;
+    let reason = '';
+    if (!canEditBillingCycle(month)) reason = 'kỳ đang khóa';
+    else if (ctx.month !== month) reason = 'form chưa tải đúng kỳ';
+    else if (!ctx.tenant) reason = 'không có form khách';
+    else if (ctx.isPaidLocked || ctx.bill?.status === 'paid') reason = 'đã thu tiền';
+    else if (!ctx.tenant.persisted_tenant_id) reason = 'thiếu hồ sơ khách để lưu';
+    if (reason) excluded.push({ roomId: ctx.room.id, label, reason });
+    else eligible.push(ctx);
+  });
+  return { eligible, excluded };
+}
+
+function getEvnBatchFileKey(file) {
+  return JSON.stringify([file.name, file.size, file.lastModified]);
+}
+
+function validateEvnBatchRow(row, rows = evnBatchState.rows, month = evnBatchState.month) {
+  const errors = [];
+  const parsed = parseEvnBatchMoney(row.amountInput);
+  const rooms = getEvnBatchRooms(month);
+  const ctx = rooms.eligible.find(item => item.room.id === row.roomId);
+  const bill = row.reviewed ? row.reviewBill : ctx?.bill;
+  const oldUrl = bill?.evn_bill_image_url || '';
+  const amount = parsed.keep ? Number(bill?.electricity_amount ?? 0) : parsed.amount;
+  const needsAmount = !!ctx && parsed.valid && (amount < EVN_BATCH_AMOUNT_MIN || amount > EVN_BATCH_AMOUNT_MAX);
+  if (month !== getSelectedBillingCycleStart()) errors.push('Kỳ đã đổi, chọn lại ảnh.');
+  if (!canEditBillingCycle(month)) errors.push('Kỳ đang khóa, không thể lưu.');
+  if (row.imageState !== 'ready') errors.push(row.imageError || 'Đang kiểm tra ảnh.');
+  if (rows.findIndex(item => item.fileKey === row.fileKey) !== rows.indexOf(row)) errors.push('File trùng với ảnh đã chọn trước đó.');
+  if (!row.roomId) errors.push('Chọn phòng cho ảnh này.');
+  else if (!ctx) errors.push(rooms.excluded.find(item => item.roomId === row.roomId)?.reason || 'Phòng không có form trong kỳ này.');
+  else if (row.tenantId !== ctx.tenant.persisted_tenant_id) errors.push('Hồ sơ khách đã đổi, chọn lại phòng.');
+  if (row.roomId && rows.some(item => item !== row && item.roomId === row.roomId)) errors.push('Hai ảnh đang chọn cùng một phòng. Bỏ một ảnh hoặc đổi phòng.');
+  if (!parsed.valid) errors.push(parsed.message);
+  if (parsed.valid && (!Number.isSafeInteger(amount) || amount < 0)) errors.push('Tiền điện đang lưu không hợp lệ, kiểm tra lại phòng này.');
+  if (oldUrl && row.ackImage !== oldUrl) errors.push('Cần xác nhận thay ảnh cũ.');
+  if (needsAmount && row.ackAmount !== amount) errors.push('Cần xác nhận tiền điện ngoài ngưỡng.');
+  return { errors, amount, keep: !!parsed.keep, oldUrl, needsAmount, ctx };
+}
+
+function releaseEvnBatchPreview(row) {
+  if (row.previewImage) {
+    row.previewImage.onload = null;
+    row.previewImage.onerror = null;
+    row.previewImage.src = '';
+    row.previewImage = null;
+  }
+  if (row.previewUrl) URL.revokeObjectURL(row.previewUrl);
+  row.previewUrl = '';
+}
+
+function ensureEvnBatchPreview(row) {
+  if (!row.file || row.phase === 'saved' || row.imageState === 'failed' || row.previewUrl) return;
+  try {
+    row.previewUrl = URL.createObjectURL(row.file);
+    const element = document.getElementById(`evnBatchImage-${row.id}`);
+    if (element) { element.src = row.previewUrl; element.hidden = false; }
+    if (row.imageState === 'ready') return;
+    const probe = new Image();
+    row.previewImage = probe;
+    const finish = readable => {
+      if (!evnBatchState.rows.includes(row) || row.previewImage !== probe) return;
+      row.previewImage = null;
+      probe.onload = null;
+      probe.onerror = null;
+      row.imageState = readable ? 'ready' : 'failed';
+      row.imageError = readable ? '' : 'Không đọc được ảnh. Chọn JPG/PNG hoặc ảnh trình duyệt mở được.';
+      if (!readable) {
+        releaseEvnBatchPreview(row);
+        if (element) { element.removeAttribute('src'); element.hidden = true; }
+      }
+      refreshEvnBatchFeedback();
+    };
+    probe.onload = () => finish(probe.naturalWidth > 0 && probe.naturalHeight > 0);
+    probe.onerror = () => finish(false);
+    probe.src = row.previewUrl;
+  } catch (error) {
+    releaseEvnBatchPreview(row);
+    row.imageState = 'failed';
+    row.imageError = 'Không tạo được ảnh xem trước. Chọn lại ảnh.';
+  }
+}
+
+function setEvnBatchOpen(open) {
+  evnBatchState.open = open;
+  evnBatchState.rows.forEach(row => {
+    if (open) ensureEvnBatchPreview(row);
+    else releaseEvnBatchPreview(row);
+  });
+  refreshEvnBatchFeedback();
+}
+
+function addEvnBatchFiles(files) {
+  if (evnBatchState.busy) return;
+  const month = getSelectedBillingCycleStart();
+  if (!canEditBillingCycle(month)) return;
+  if (evnBatchState.rows.length && evnBatchState.month !== month) {
+    evnBatchState.notice = 'Kỳ đã đổi, chọn lại ảnh. Bấm Bỏ lượt này trước khi chọn ảnh mới.';
+    renderEvnBatch();
+    return;
+  }
+  const incoming = Array.from(files || []);
+  if (incoming.length + evnBatchState.rows.length > EVN_BATCH_MAX_FILES) {
+    evnBatchState.notice = `Tối đa ${EVN_BATCH_MAX_FILES} ảnh mỗi lượt. Đang có ${evnBatchState.rows.length} ảnh, vừa chọn ${incoming.length} ảnh: chưa thêm ảnh nào.`;
+    renderEvnBatch();
+    return;
+  }
+  evnBatchState.month = month;
+  evnBatchState.open = true;
+  evnBatchState.notice = '';
+  incoming.forEach(file => {
+    const isImage = file.type ? /^image\//i.test(file.type) : /\.(?:jpe?g|png|gif|webp|avif|bmp|heic|heif|svg)$/i.test(file.name);
+    evnBatchState.rows.push({
+      id: evnBatchState.nextId++, file, fileName: file.name, fileKey: getEvnBatchFileKey(file),
+      roomId: '', tenantId: '', amountInput: '', ackImage: '', ackAmount: null,
+      imageState: isImage ? 'pending' : 'failed', imageError: isImage ? '' : 'File này không phải ảnh.',
+      previewUrl: '', previewImage: null, phase: 'ready', message: '', checkpoint: null, reviewed: false
+    });
+  });
+  renderEvnBatch();
+}
+
+function updateEvnBatchRow(id, field, value) {
+  const row = evnBatchState.rows.find(item => item.id === id);
+  if (!row || evnBatchState.busy || row.phase === 'saved' || row.checkpoint) return;
+  if (field === 'roomId') {
+    row.roomId = value;
+    row.tenantId = window._billingMonthContextMap?.[value]?.tenant?.persisted_tenant_id || '';
+    row.reviewed = false;
+    row.ackImage = '';
+    row.ackAmount = null;
+  } else if (field === 'amountInput') {
+    row.amountInput = value;
+    row.ackAmount = null;
+  } else if (field === 'ackImage') {
+    row.ackImage = value ? validateEvnBatchRow(row).oldUrl : '';
+  } else if (field === 'ackAmount') {
+    row.ackAmount = value ? validateEvnBatchRow(row).amount : null;
+  } else return;
+  row.phase = 'ready';
+  row.message = '';
+  refreshEvnBatchFeedback();
+}
+
+function removeEvnBatchRow(id) {
+  if (evnBatchState.busy) return;
+  const row = evnBatchState.rows.find(item => item.id === id);
+  if (!row) return;
+  if (row.checkpoint && !confirm('Chưa chắc phòng này đã lưu. Kiểm tra lại form phòng trước khi bỏ ảnh. Vẫn bỏ ảnh?')) return;
+  releaseEvnBatchPreview(row);
+  evnBatchState.rows = evnBatchState.rows.filter(item => item !== row);
+  renderEvnBatch();
+}
+
+function clearEvnBatch() {
+  if (evnBatchState.busy) return;
+  if (evnBatchState.rows.length && !confirm('Bỏ lượt ảnh đang chọn? Dữ liệu đã lưu của các phòng vẫn giữ nguyên.')) return;
+  evnBatchState.rows.forEach(releaseEvnBatchPreview);
+  evnBatchState.rows = [];
+  evnBatchState.month = getSelectedBillingCycleStart();
+  evnBatchState.notice = '';
+  evnBatchState.hasRun = false;
+  renderEvnBatch();
+}
+
+function getEvnBatchFeedback(row, validation) {
+  if (row.phase === 'saved') return { kind: 'success', text: 'Đã lưu (đã đọc lại).' };
+  if (row.phase === 'saving') return { kind: 'warning', text: 'Đang lưu và kiểm tra lại...' };
+  if (row.phase === 'uncertain') return { kind: 'warning', text: 'Chưa chắc, kiểm tra lại phòng này. ' + row.message };
+  if (row.phase === 'error') return { kind: 'error', text: 'Chưa lưu: ' + row.message };
+  if (validation.errors.length) return { kind: row.imageState === 'failed' ? 'error' : 'warning', text: validation.errors.join(' ') };
+  return { kind: 'success', text: validation.keep ? `Sẵn sàng. Giữ nguyên ${fmt(validation.amount)} đang lưu.` : `Sẵn sàng: ${fmt(validation.amount)}.` };
+}
+
+function refreshEvnBatchFeedback() {
+  const sameMonth = !evnBatchState.month || evnBatchState.month === getSelectedBillingCycleStart();
+  let ready = 0;
+  let retry = 0;
+  evnBatchState.rows.forEach(row => {
+    const validation = validateEvnBatchRow(row);
+    const feedback = getEvnBatchFeedback(row, validation);
+    const element = document.getElementById(`evnBatchMessage-${row.id}`);
+    if (element) { element.textContent = feedback.text; element.className = `evn-batch-message evn-batch-${feedback.kind}`; }
+    const saved = row.phase === 'saved';
+    const frozen = evnBatchState.busy || saved || !!row.checkpoint;
+    ['Room', 'Amount', 'Replace', 'AmountAck'].forEach(part => {
+      const input = document.getElementById(`evnBatch${part}-${row.id}`);
+      if (input) input.disabled = frozen;
+    });
+    const replace = document.getElementById(`evnBatchReplaceLabel-${row.id}`);
+    if (replace) replace.hidden = saved || !validation.oldUrl;
+    const amountAck = document.getElementById(`evnBatchAmountLabel-${row.id}`);
+    if (amountAck) amountAck.hidden = saved || !validation.needsAmount;
+    const amountText = document.getElementById(`evnBatchAmountText-${row.id}`);
+    if (amountText) amountText.textContent = `Xác nhận ${fmt(validation.amount)} (ngoài ${fmt(EVN_BATCH_AMOUNT_MIN)} - ${fmt(EVN_BATCH_AMOUNT_MAX)}).`;
+    const keep = document.getElementById(`evnBatchKeep-${row.id}`);
+    if (keep) keep.textContent = validation.keep && validation.ctx ? `Để trống: giữ nguyên ${fmt(validation.amount)} đang lưu.` : '';
+    const replaceInput = document.getElementById(`evnBatchReplace-${row.id}`);
+    if (replaceInput) replaceInput.checked = !!validation.oldUrl && row.ackImage === validation.oldUrl;
+    const amountInput = document.getElementById(`evnBatchAmountAck-${row.id}`);
+    if (amountInput) amountInput.checked = row.ackAmount === validation.amount;
+    if (!saved && row.phase !== 'saving' && !validation.errors.length && !row.checkpoint) ready++;
+    if ((row.phase === 'error' && !validation.errors.length) || row.phase === 'uncertain') retry++;
+  });
+  const save = document.getElementById('evnBatchSave');
+  if (save) {
+    save.textContent = evnBatchState.busy ? 'Đang lưu...' : `Xác nhận và lưu ${ready} phòng`;
+    save.disabled = evnBatchState.busy || !sameMonth || !ready;
+  }
+  const retryButton = document.getElementById('evnBatchRetry');
+  if (retryButton) { retryButton.hidden = !retry; retryButton.disabled = evnBatchState.busy || !sameMonth; }
+  const notice = document.getElementById('evnBatchNotice');
+  if (notice) notice.textContent = evnBatchState.notice;
+  const summary = document.getElementById('evnBatchSummary');
+  if (summary) {
+    const saved = evnBatchState.rows.filter(row => row.phase === 'saved').length;
+    summary.textContent = evnBatchState.hasRun ? `Đã lưu ${saved}/${evnBatchState.rows.length} phòng. Các ảnh chưa lưu có lý do ở từng dòng.` : `${evnBatchState.rows.length}/${EVN_BATCH_MAX_FILES} ảnh đã chọn.`;
+  }
+}
+
+function renderEvnBatch() {
+  const root = document.getElementById('billingEvnBatch');
+  if (!root) return;
+  const month = getSelectedBillingCycleStart();
+  if (!evnBatchState.rows.length) evnBatchState.month = month;
+  const sameMonth = evnBatchState.month === month;
+  const editable = !!month && canEditBillingCycle(month);
+  const rooms = getEvnBatchRooms(month);
+  if (!sameMonth || !evnBatchState.open) evnBatchState.rows.forEach(releaseEvnBatchPreview);
+  const rowsHtml = sameMonth && editable ? evnBatchState.rows.map(row => {
+    const options = rooms.eligible.map(ctx => `<option value="${esc(ctx.room.id)}" ${row.roomId === ctx.room.id ? 'selected' : ''}>Phòng ${esc(ctx.room.room_number)}</option>`).join('');
+    const excluded = rooms.excluded.find(item => item.roomId === row.roomId);
+    const unavailable = row.roomId && !rooms.eligible.some(ctx => ctx.room.id === row.roomId)
+      ? `<option value="${esc(row.roomId)}" selected disabled>${esc(excluded?.label || 'Phòng đã chọn')} - ${esc(excluded?.reason || 'không còn form')}</option>` : '';
+    return `<div class="evn-batch-row">
+      <div class="evn-batch-thumb"><img id="evnBatchImage-${row.id}" ${row.previewUrl ? `src="${esc(row.previewUrl)}"` : 'hidden'} alt="Ảnh EVN vừa chọn"></div>
+      <div class="evn-batch-name">${esc(row.fileName)}</div>
+      <button class="evn-batch-remove" type="button" title="Bỏ ảnh" aria-label="Bỏ ảnh ${esc(row.fileName)}" onclick="removeEvnBatchRow(${row.id})" ${evnBatchState.busy ? 'disabled' : ''}>&times;</button>
+      <div class="evn-batch-fields">
+        <label class="evn-batch-field">Phòng<select class="form-input" id="evnBatchRoom-${row.id}" onchange="updateEvnBatchRow(${row.id},'roomId',this.value)"><option value="">Chọn phòng</option>${options}${unavailable}</select></label>
+        <label class="evn-batch-field">Tiền điện (VNĐ)<input class="form-input" type="text" inputmode="numeric" id="evnBatchAmount-${row.id}" value="${esc(row.amountInput)}" placeholder="Giữ nguyên" oninput="updateEvnBatchRow(${row.id},'amountInput',this.value)"><span class="evn-batch-meta" id="evnBatchKeep-${row.id}"></span></label>
+      </div>
+      <div class="evn-batch-feedback">
+        <div class="evn-batch-message" id="evnBatchMessage-${row.id}" role="status"></div>
+        <label class="evn-batch-ack" id="evnBatchReplaceLabel-${row.id}" hidden><input type="checkbox" id="evnBatchReplace-${row.id}" onchange="updateEvnBatchRow(${row.id},'ackImage',this.checked)"><span>Đã có ảnh, lưu sẽ thay ảnh cũ. Đồng ý thay.</span></label>
+        <label class="evn-batch-ack" id="evnBatchAmountLabel-${row.id}" hidden><input type="checkbox" id="evnBatchAmountAck-${row.id}" onchange="updateEvnBatchRow(${row.id},'ackAmount',this.checked)"><span id="evnBatchAmountText-${row.id}"></span></label>
+      </div>
+    </div>`;
+  }).join('') : '';
+  root.innerHTML = `<details class="evn-batch-panel" id="evnBatchPanel" ${evnBatchState.open ? 'open' : ''}>
+    <summary class="evn-batch-heading"><span>Nhập ảnh EVN hàng loạt</span><span class="evn-batch-chevron" aria-hidden="true">&#9662;</span></summary>
+    <div class="evn-batch-body">
+      <div class="evn-batch-meta">${esc(getPeriodMonthTitle(month))}</div>
+      ${!editable ? '<p class="evn-batch-warning">Kỳ đang khóa, chưa thể chọn ảnh.</p>' : !sameMonth ? '<p class="evn-batch-warning">Kỳ đã đổi, chọn lại ảnh. Bỏ lượt cũ trước khi chọn ảnh cho kỳ này.</p>' : `
+        <label class="evn-batch-picker">Chọn ảnh EVN (tối đa ${EVN_BATCH_MAX_FILES})<input class="evn-batch-file" type="file" accept="image/*" multiple ${evnBatchState.busy ? 'disabled' : ''} onchange="addEvnBatchFiles(this.files);this.value=''"></label>
+        ${rooms.excluded.length ? `<p class="evn-batch-meta">Không chọn được: ${rooms.excluded.map(item => `${esc(item.label)} (${esc(item.reason)})`).join('; ')}.</p>` : ''}
+        ${!rooms.eligible.length ? '<p class="evn-batch-warning">Không có phòng chưa thu tiền đủ điều kiện trong kỳ này.</p>' : ''}
+      `}
+      <div class="evn-batch-notice evn-batch-warning" id="evnBatchNotice" role="status"></div>
+      <div class="evn-batch-list">${rowsHtml}</div>
+      <p class="evn-batch-meta" id="evnBatchSummary" aria-live="polite"></p>
+      <div class="evn-batch-actions">
+        ${sameMonth && editable ? '<button class="btn btn-primary" type="button" id="evnBatchSave" onclick="saveEvnBatch(false)">Xác nhận và lưu</button><button class="btn btn-outline" type="button" id="evnBatchRetry" onclick="saveEvnBatch(true)" hidden>Thử lại các dòng lỗi</button>' : ''}
+        ${evnBatchState.rows.length ? `<button class="btn btn-outline" type="button" onclick="clearEvnBatch()" ${evnBatchState.busy ? 'disabled' : ''}>Bỏ lượt này</button>` : ''}
+      </div>
+    </div>
+  </details>`;
+  const panel = document.getElementById('evnBatchPanel');
+  panel.addEventListener('toggle', () => {
+    if (document.getElementById('evnBatchPanel') === panel) setEvnBatchOpen(panel.open && sameMonth && editable);
+  });
+  if (evnBatchState.open && sameMonth && editable) evnBatchState.rows.forEach(ensureEvnBatchPreview);
+  refreshEvnBatchFeedback();
+}
+
+async function readEvnBatchBill(roomId, tenantId, month) {
+  const result = await sb.from('monthly_bills').select('evn_bill_image_url,electricity_amount,total_amount,status')
+    .eq('room_id', roomId).eq('tenant_id', tenantId).eq('billing_month', month).maybeSingle();
+  if (result.error) throw new Error('Không đọc được bill: ' + (result.error.message || 'lỗi kết nối'));
+  return result.data || null;
+}
+
+async function verifyEvnBatchWrite(checkpoint) {
+  try {
+    const bill = await readEvnBatchBill(checkpoint.roomId, checkpoint.tenantId, checkpoint.month);
+    const billMatches = !!checkpoint.expectedPath && bill?.evn_bill_image_url === checkpoint.expectedPath
+      && bill.electricity_amount != null && bill.electricity_amount !== '' && Number(bill.electricity_amount) === checkpoint.amount;
+    if (!billMatches) return { confirmed: false, bill, reason: 'Ảnh hoặc tiền điện đọc lại chưa khớp.' };
+    const { data: sheet, error } = await sb.from('monthly_room_sheet_data').select('tenant_id,electricity_amount,total_amount')
+      .eq('room_id', checkpoint.roomId).eq('billing_month', checkpoint.month).maybeSingle();
+    const confirmed = !error && sheet?.tenant_id === checkpoint.tenantId
+      && sheet.electricity_amount != null && sheet.electricity_amount !== '' && Number(sheet.electricity_amount) === checkpoint.amount
+      && sheet.total_amount != null && sheet.total_amount !== '' && bill.total_amount != null && bill.total_amount !== ''
+      && Number(sheet.total_amount) === Number(bill.total_amount);
+    return { confirmed, bill, billMatches, reason: confirmed ? '' : 'Bill đã có ảnh và tiền, nhưng chưa xác nhận được bảng tiền tháng. Không tải lại ảnh.' };
+  } catch (error) {
+    return { confirmed: false, readFailed: true, reason: error?.message || 'Không đọc lại được dữ liệu.' };
+  }
+}
+
+function prepareEvnBatchFile(row, month, oldUrl) {
+  let file = row.file;
+  let path = buildEvnStoragePath(row.roomId, month, file);
+  const oldStorage = parseStorageReference(oldUrl);
+  if (oldStorage?.bucket === 'nhatro-docs' && oldStorage.path === path) {
+    // The legacy uploader overwrites an existing object at the same path before saving the bill.
+    const suffix = crypto.randomUUID().slice(0, 12);
+    const name = `${getFileBaseName(file.name, 'EVN').slice(0, 120)}-ban-thay-${suffix}.jpg`;
+    file = new File([file], name, { type: file.type, lastModified: file.lastModified });
+    path = buildEvnStoragePath(row.roomId, month, file);
+    if (path === oldStorage.path) throw new Error('Không tạo được tên ảnh thay thế. Chưa lưu ảnh.');
+  }
+  return { file, path };
+}
+
+function finishEvnBatchRow(row, verification) {
+  if (verification.confirmed) {
+    row.phase = 'saved';
+    row.message = '';
+    row.checkpoint = null;
+    releaseEvnBatchPreview(row);
+    row.file = null;
+  } else if (!verification.readFailed && verification.bill?.status === 'paid' && (verification.bill.evn_bill_image_url || '') === row.checkpoint.oldUrl) {
+    row.phase = 'error';
+    row.message = 'Phòng đã thu tiền (PAID), chưa lưu ảnh này.';
+    row.checkpoint = null;
+  } else {
+    row.phase = 'uncertain';
+    row.message = verification.reason;
+  }
+}
+
+function setEvnBatchFormBusy(busy) {
+  const ids = ['billingPeriodPicker', 'billingSummary', 'billingContent', 'billingCollectionPanel'];
+  const elements = ids.map(id => document.getElementById(id));
+  elements.push(document.querySelector('#page-billing .page-header-actions'));
+  elements.filter(Boolean).forEach(element => {
+    if (busy) {
+      element.dataset.evnBatchWasInert = element.inert ? '1' : '0';
+      element.inert = true;
+    } else {
+      element.inert = element.dataset.evnBatchWasInert === '1';
+      delete element.dataset.evnBatchWasInert;
+    }
+  });
+}
+
+async function saveEvnBatchRow(row, month, confirmedAmount) {
+  if (row.checkpoint) {
+    const previous = await verifyEvnBatchWrite(row.checkpoint);
+    if (previous.confirmed || previous.billMatches || previous.readFailed) { finishEvnBatchRow(row, previous); return; }
+    const unchanged = (previous.bill?.evn_bill_image_url || '') === row.checkpoint.oldUrl
+      && Number(previous.bill?.electricity_amount ?? 0) === row.checkpoint.beforeAmount;
+    if (!unchanged || previous.bill?.status === 'paid') { finishEvnBatchRow(row, previous); return; }
+    row.checkpoint = null;
+  }
+  if (month !== getSelectedBillingCycleStart()) throw new Error('Kỳ đã đổi, chọn lại ảnh.');
+  const ctx = getEvnBatchRooms(month).eligible.find(item => item.room.id === row.roomId);
+  if (!ctx || ctx.tenant.persisted_tenant_id !== row.tenantId) throw new Error('Phòng đã khóa hoặc hồ sơ khách đã đổi. Chọn lại phòng.');
+  const bill = await readEvnBatchBill(row.roomId, row.tenantId, month);
+  row.reviewBill = bill;
+  row.reviewed = true;
+  if (bill?.status === 'paid') throw new Error('Phòng đã thu tiền (PAID), chưa lưu ảnh này.');
+  const validation = validateEvnBatchRow(row);
+  if (validation.errors.length) throw new Error(validation.errors.join(' '));
+  if (validation.amount !== confirmedAmount) throw new Error('Tiền điện đang lưu đã đổi. Kiểm tra rồi xác nhận lại.');
+  if (month !== getSelectedBillingCycleStart()) throw new Error('Kỳ đã đổi, chọn lại ảnh.');
+  const input = document.getElementById(`bEvn-${row.roomId}`);
+  const money = document.getElementById(`bElec-${row.roomId}`);
+  if (!input || !money || input.disabled || money.disabled) throw new Error('Form phòng chưa sẵn sàng hoặc đang khóa.');
+  if (input.files?.length) throw new Error('Form phòng đang có ảnh chọn riêng. Lưu hoặc bỏ ảnh đó trước.');
+  const upload = prepareEvnBatchFile(row, month, validation.oldUrl);
+  const originalMoney = money.value;
+  try {
+    const transfer = new DataTransfer();
+    transfer.items.add(upload.file);
+    input.files = transfer.files;
+  } catch (error) {
+    throw new Error('Trình duyệt không gán được ảnh. Dùng form phòng hoặc thử trình duyệt khác.');
+  }
+  let verification;
+  try {
+    if (!input.files?.length || getEvnBatchFileKey(input.files[0]) !== getEvnBatchFileKey(upload.file)) {
+      throw new Error('Trình duyệt chưa gán được ảnh. Dùng form phòng hoặc thử trình duyệt khác.');
+    }
+    money.value = String(validation.amount);
+    calcBillRoom(row.roomId);
+    row.checkpoint = { roomId: row.roomId, tenantId: row.tenantId, month, amount: validation.amount, beforeAmount: Number(bill?.electricity_amount ?? 0), oldUrl: validation.oldUrl, expectedPath: upload.path };
+    try {
+      await saveBillRoom(row.roomId, row.tenantId, month);
+    } catch (error) {
+      // A failed response or form refresh does not prove the write failed.
+    }
+    verification = await verifyEvnBatchWrite(row.checkpoint);
+    finishEvnBatchRow(row, verification);
+  } finally {
+    if (document.getElementById(`bEvn-${row.roomId}`) === input) input.value = '';
+    if (document.getElementById(`bElec-${row.roomId}`) === money) {
+      money.value = verification?.billMatches ? String(validation.amount) : originalMoney;
+      calcBillRoom(row.roomId);
+    }
+  }
+}
+
+async function saveEvnBatch(retryOnly = false) {
+  if (evnBatchState.busy) return;
+  if (Object.values(window.__busyActions || {}).some(Boolean)) {
+    evnBatchState.notice = 'Có thao tác đang lưu. Chờ xong rồi thử lại.';
+    refreshEvnBatchFeedback();
+    return;
+  }
+  const month = evnBatchState.month;
+  if (month !== getSelectedBillingCycleStart()) {
+    evnBatchState.notice = 'Kỳ đã đổi, chọn lại ảnh.';
+    renderEvnBatch();
+    return;
+  }
+  if (!canEditBillingCycle(month)) {
+    evnBatchState.notice = 'Kỳ đang khóa, không thể lưu.';
+    renderEvnBatch();
+    return;
+  }
+  const manualFiles = document.getElementById('billingContent')?.querySelectorAll('input[type="file"][id^="bEvn-"]') || [];
+  if (Array.from(manualFiles).some(input => input.files?.length)) {
+    evnBatchState.notice = 'Có ảnh đang chọn riêng trong form phòng. Lưu hoặc bỏ ảnh đó trước khi nhập hàng loạt.';
+    refreshEvnBatchFeedback();
+    return;
+  }
+  const candidates = evnBatchState.rows.filter(row => row.phase !== 'saved' && (retryOnly ? ['error', 'uncertain'].includes(row.phase) : !row.checkpoint))
+    .map(row => ({ row, validation: validateEvnBatchRow(row) }))
+    .filter(item => item.row.checkpoint || !item.validation.errors.length);
+  if (!candidates.length) {
+    evnBatchState.notice = 'Chưa có dòng đủ điều kiện. Kiểm tra lý do ở từng ảnh.';
+    refreshEvnBatchFeedback();
+    return;
+  }
+  const lines = candidates.map(({ row, validation }) => {
+    const amount = row.checkpoint?.amount ?? validation.amount;
+    const roomNumber = window._billingMonthContextMap?.[row.roomId]?.room.room_number || row.roomId;
+    return `Phòng ${roomNumber}: ${validation.keep ? 'giữ nguyên ' : ''}${fmt(amount)} - ${row.fileName}`;
+  });
+  const skipped = evnBatchState.rows.filter(row => row.phase !== 'saved' && !candidates.some(item => item.row === row));
+  const skipText = skipped.length ? `\n\nChưa lưu ${skipped.length} ảnh:\n${skipped.map(row => `${row.fileName}: ${validateEvnBatchRow(row).errors.join(' ')}`).join('\n')}` : '';
+  if (!confirm(`${getPeriodMonthTitle(month)}\nXác nhận ${candidates.length} phòng:\n${lines.join('\n')}${skipText}`)) return;
+  evnBatchState.busy = true;
+  evnBatchState.hasRun = true;
+  evnBatchState.notice = '';
+  setEvnBatchFormBusy(true);
+  renderEvnBatch();
+  try {
+    for (const { row, validation } of candidates) {
+      row.phase = 'saving';
+      refreshEvnBatchFeedback();
+      try {
+        if (month !== getSelectedBillingCycleStart()) throw new Error('Kỳ đã đổi, chọn lại ảnh.');
+        await saveEvnBatchRow(row, month, row.checkpoint?.amount ?? validation.amount);
+      } catch (error) {
+        row.phase = row.checkpoint ? 'uncertain' : 'error';
+        row.message = error?.message || 'Không lưu được phòng này.';
+      }
+      refreshEvnBatchFeedback();
+    }
+  } finally {
+    evnBatchState.busy = false;
+    setEvnBatchFormBusy(false);
+    renderEvnBatch();
+  }
+}
+// EVN_BATCH_END
+
 function renderBillingSummary(month, contexts = [], fullOccupancyBase = getFullOccupancyBaseAmount()) {
   const el = document.getElementById('billingSummary');
   const collectionEl = document.getElementById('billingCollectionPanel');
@@ -11000,6 +11529,7 @@ async function loadBillingMonth() {
     renderBillingEvnPreview(ctx.room.id, ctx.bill?.evn_bill_image_url || '', ctx.tenant?.persisted_tenant_id || ctx.tenant?.id || '', month);
   });
   enhanceFileInputs(document.getElementById('billingContent') || document);
+  renderEvnBatch();
 }
 
 function calcBillRoom(roomId) {
