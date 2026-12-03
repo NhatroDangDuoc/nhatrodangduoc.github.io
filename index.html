@@ -3564,7 +3564,15 @@ function formatKwh(value) {
   return Number(value || 0).toLocaleString('vi-VN', { maximumFractionDigits: 2 });
 }
 
-const COMMON_ELECTRIC_NOTE_PATTERN = /Điện dùng chung:\s*([\d.,]+)\s*(?:→|->)\s*([\d.,]+)\s*=\s*([\d.,]+)\s*kWh\s*[×x]\s*([\d.,]+)đ?\s*=\s*([\d.,]+)đ?(?: \(Mốc: (\d{4}-(?:0[1-9]|1[0-2])-01)\))?/i;
+const COMMON_ELECTRIC_NOTE_PATTERN = /Điện dùng chung:\s*([\d.,]+)\s*(?:→|->)\s*([\d.,]+)\s*=\s*([\d.,]+)\s*kWh\s*[×x]\s*([\d.,]+)đ?\s*=\s*([\d.,]+)đ?(?: \(Mốc: (\d{4}-(?:0[1-9]|1[0-2])-01)\))?(?: \(Ngày số cũ: (\d{4}-\d{2}-\d{2})\))?(?: \(Ngày số mới: (\d{4}-\d{2}-\d{2})\))?/i;
+
+function getCommonElectricEntryDate(now = new Date()) {
+  return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Ho_Chi_Minh', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
+}
+
+function validCommonElectricDate(value) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(value || '') && formatIsoDate(parseIsoDate(value)) === value ? value : '';
+}
 
 function parseCommonElectricDeductionNote(note = '') {
   const match = String(note || '').match(COMMON_ELECTRIC_NOTE_PATTERN);
@@ -3575,7 +3583,9 @@ function parseCommonElectricDeductionNote(note = '') {
     usage: parseVietnameseNumber(match[3]),
     price: parseVietnameseNumber(match[4]),
     amount: parseVietnameseNumber(match[5]),
-    sourceMonth: match[6] || ''
+    sourceMonth: match[6] || '',
+    sourceDate: validCommonElectricDate(match[7]),
+    readingDate: validCommonElectricDate(match[8])
   };
 }
 
@@ -3586,7 +3596,25 @@ function getSavedCommonElectricDeduction(bill) {
   if (previous < 0 || current < previous || !Number.isSafeInteger(price) || price <= 0 || !Number.isSafeInteger(amount) || amount < 0) return null;
   // Legacy display rounded the meter figures to two decimals before writing the note.
   if (Math.abs(current - previous - usage) > .011 || Math.abs(amount - usage * price) > price * .005 + 1) return null;
+  const anchor = COMMON_ELECTRIC_DEDUCTION_VERIFIED_ANCHOR;
+  if (!parsed.sourceDate && parsed.previous === anchor.reading && parsed.sourceMonth === anchor.month) {
+    parsed.sourceDate = anchor.date;
+  }
   return parsed;
+}
+
+function formatCommonElectricBillNote(bill) {
+  const note = String(bill?.deduction_note || '');
+  const reading = getSavedCommonElectricDeduction(bill);
+  if (!reading) return note;
+  const dates = [
+    reading.sourceDate ? `Mốc cũ: ${fmtDate(reading.sourceDate)}` : '',
+    reading.readingDate ? `Ghi số mới: ${fmtDate(reading.readingDate)}` : ''
+  ].filter(Boolean);
+  return note.replace(COMMON_ELECTRIC_NOTE_PATTERN, () =>
+    buildCommonElectricDeductionNote({ ...reading, sourceMonth: '', sourceDate: '', readingDate: '' }) +
+    (dates.length ? ` (${dates.join('; ')})` : '')
+  );
 }
 
 async function fetchCommonElectricHistory(roomId) {
@@ -3618,13 +3646,18 @@ function getCommonElectricDeductionDefaults(bill, month, history) {
   const latestMonth = useAnchor ? anchor.month : previousMonths.at(-1) || '';
   const readings = months.get(latestMonth) || [];
   const ambiguous = !useAnchor && readings.some(reading => reading.current !== readings[0].current);
-  const latest = useAnchor ? { current: anchor.reading } : !ambiguous ? readings[0] : null;
+  const latest = useAnchor ? { current: anchor.reading, readingDate: anchor.date } : !ambiguous ? readings[0] : null;
+  const latestDates = new Set(readings.map(reading => reading.readingDate).filter(Boolean));
+  const latestDate = useAnchor ? anchor.date : latestDates.size === 1 ? [...latestDates][0] : '';
   const belowAnchor = anchor.month < latestMonth && latest?.current < anchor.reading;
   const seed = history !== null && month === COMMON_ELECTRIC_DEDUCTION_START_MONTH;
   const previous = saved?.previous ?? latest?.current ?? (seed ? COMMON_ELECTRIC_DEDUCTION_BASE_READING : null);
   const sourceMonth = saved
     ? (saved.sourceMonth && saved.sourceMonth <= month ? saved.sourceMonth : latest?.current === saved.previous ? latestMonth : '')
     : latest ? latestMonth : seed ? COMMON_ELECTRIC_DEDUCTION_START_MONTH : '';
+  const sourceDate = saved
+    ? saved.sourceDate || (latest?.current === saved.previous && latestMonth === sourceMonth ? latestDate : '')
+    : (latest ? latestDate : '') || (seed ? COMMON_ELECTRIC_DEDUCTION_START_MONTH : '');
   const missing = [];
   const coveredBy = !saved ? [...months.keys()].filter(key => key > month).sort().find(key =>
     months.get(key).some(reading => reading.sourceMonth && reading.sourceMonth < month)) || '' : '';
@@ -3640,11 +3673,11 @@ function getCommonElectricDeductionDefaults(bill, month, history) {
       : !saved && belowAnchor ? 'Mốc điện P9 trên bill gần nhất thấp hơn mốc đã đối chiếu. Kiểm tra trước khi chốt.'
       : !saved && ambiguous ? 'Kỳ trước có nhiều mốc điện P9 khác nhau. Cần đối chiếu lịch sử.' : '';
   return {
-    month, previous, sourceMonth, saved, missing, blocked, coveredBy, verifiedAnchor: !saved && useAnchor ? anchor : null,
+    month, previous, sourceMonth, sourceDate, saved, missing, blocked, coveredBy,
     current: saved?.current ?? '',
     price: saved?.price ?? COMMON_ELECTRIC_DEDUCTION_DEFAULT_PRICE,
     amount: saved?.amount ?? 0,
-    draftKey: JSON.stringify([previous, sourceMonth, saved?.current, saved?.price, saved?.amount, blocked, coveredBy])
+    draftKey: JSON.stringify([previous, sourceMonth, sourceDate, saved?.current, saved?.price, saved?.amount, saved?.readingDate, blocked, coveredBy])
   };
 }
 
@@ -3658,15 +3691,21 @@ function getCommonElectricDeductionInput(roomId) {
   const ctx = window._billingMonthContextMap?.[roomId];
   const defaults = ctx?.commonElectric;
   if (!defaults || defaults.blocked) return { ok: false, message: defaults?.blocked || 'Chưa tải được mốc điện P9.' };
-  const manualMonth = document.getElementById(`bCommonElecAnchorMonth-${roomId}`)?.value || '';
+  const manualDate = validCommonElectricDate(document.getElementById(`bCommonElecAnchorDate-${roomId}`)?.value);
   const previous = defaults.previous ?? getInputNumberOrNull(`bCommonElecAnchor-${roomId}`);
   const current = getInputNumberOrNull(`bCommonElecCur-${roomId}`);
   const price = Number(document.getElementById(`bCommonElecPrice-${roomId}`)?.value || 0);
-  const sourceMonth = defaults.previous == null ? `${manualMonth}-01` : defaults.sourceMonth;
-  if (previous == null || previous < 0 || (defaults.previous == null && (!/^\d{4}-(?:0[1-9]|1[0-2])$/.test(manualMonth) || sourceMonth >= ctx.month))) {
-    return { ok: false, message: 'Chưa có mốc: nhập số cũ đã đối chiếu và chọn kỳ trước để dùng làm mốc.' };
+  const sourceDate = defaults.previous == null ? manualDate : defaults.sourceDate;
+  const manualMonth = manualDate ? `${manualDate.slice(0, 7)}-01` : '';
+  const sourceMonth = defaults.previous == null ? (manualMonth < ctx.month ? manualMonth : '') : defaults.sourceMonth;
+  const readingDate = defaults.saved && defaults.saved.current === current
+    ? defaults.saved.readingDate
+    : validCommonElectricDate(document.getElementById(`bCommonElecCur-${roomId}`)?.dataset.recordedOn) || getCommonElectricEntryDate();
+  if (previous == null || previous < 0 || (defaults.previous == null && !sourceDate)) {
+    return { ok: false, message: 'Chưa có mốc: nhập số cũ đã đối chiếu và ngày ghi số đó.' };
   }
   if (current == null) return { ok: false, message: 'Chưa nhập số mới.' };
+  if (sourceDate && readingDate && readingDate < sourceDate) return { ok: false, message: 'Ngày ghi số mới không được trước ngày ghi số cũ.' };
   if ([previous, current].some(value => Math.abs(value * 100 - Math.round(value * 100)) > .000001 || !Number.isSafeInteger(Math.round(value * 100)))) {
     return { ok: false, message: 'Chỉ nhập tối đa 2 số lẻ cho chỉ số kWh.' };
   }
@@ -3675,11 +3714,11 @@ function getCommonElectricDeductionInput(roomId) {
   const usage = (Math.round(current * 100) - Math.round(previous * 100)) / 100;
   const amount = Math.round(usage * price);
   if (!Number.isSafeInteger(amount)) return { ok: false, message: 'Số tiền vượt giới hạn. Kiểm tra lại số mới và đơn giá.' };
-  return { ok: true, previous, current, price, usage, amount, sourceMonth };
+  return { ok: true, previous, current, price, usage, amount, sourceMonth, sourceDate, readingDate };
 }
 
 function buildCommonElectricDeductionNote(info) {
-  return `${COMMON_ELECTRIC_DEDUCTION_PREFIX}: ${formatKwh(info.previous)} → ${formatKwh(info.current)} = ${formatKwh(info.usage)} kWh × ${fmt(info.price)} = ${fmt(info.amount)}${info.sourceMonth ? ` (Mốc: ${info.sourceMonth})` : ''}`;
+  return `${COMMON_ELECTRIC_DEDUCTION_PREFIX}: ${formatKwh(info.previous)} → ${formatKwh(info.current)} = ${formatKwh(info.usage)} kWh × ${fmt(info.price)} = ${fmt(info.amount)}${info.sourceMonth ? ` (Mốc: ${info.sourceMonth})` : ''}${info.sourceDate ? ` (Ngày số cũ: ${info.sourceDate})` : ''}${info.readingDate ? ` (Ngày số mới: ${info.readingDate})` : ''}`;
 }
 
 function mergeCommonElectricDeductionNote(existingNote = '', commonNote = '') {
@@ -3707,6 +3746,8 @@ function previewCommonElectricDeduction(roomId) {
   amount.value = String(pending ? info.amount : defaults?.amount || 0);
   const shown = info.ok && !verified ? info : defaults?.saved;
   el.textContent = shown ? `${formatKwh(shown.usage)} kWh × ${fmt(shown.price)} = ${fmt(shown.amount)}` : info.message;
+  const date = document.getElementById(`bCommonElecRecordedOn-${roomId}`);
+  if (date) date.textContent = shown?.readingDate ? `Ghi số: ${fmtDate(shown.readingDate)}` : '';
   status.dataset.state = verified || defaults?.coveredBy ? 'saved' : pending ? 'draft' : 'missing';
   status.textContent = verified ? 'Đã chốt điện chung' : defaults?.coveredBy ? `Đã dồn vào kỳ ${getPeriodMonthTitle(defaults.coveredBy)}`
     : pending ? 'Đã xác nhận · Chờ lưu bill' : 'Chưa chốt điện chung';
@@ -3720,10 +3761,14 @@ function hasCommonElectricDraftChange(roomId, defaults) {
   return !defaults.saved || Number(current) !== defaults.current || Number(price) !== defaults.price;
 }
 
-function updateCommonElectricDeductionDraft(roomId, reset = false) {
+function updateCommonElectricDeductionDraft(roomId, reset = false, recordEntryDate = false) {
   const check = document.getElementById(`bCommonElecDone-${roomId}`);
   if (!check) return;
   if (reset) check.checked = false;
+  if (recordEntryDate) {
+    const input = document.getElementById(`bCommonElecCur-${roomId}`);
+    if (input) input.dataset.recordedOn = input.value === '' ? '' : getCommonElectricEntryDate();
+  }
   previewCommonElectricDeduction(roomId);
   calcBillRoom(roomId);
 }
@@ -3749,11 +3794,8 @@ function renderCommonElectricDeductionForm(id, model, lockDisabledAttr, bill) {
   const key = esc(id);
   const eventArg = jsArg(id);
   const frozen = lockDisabledAttr || model.blocked ? 'disabled' : '';
-  const source = model.verifiedAnchor
-    ? `Mốc đối chiếu ${fmtDate(model.verifiedAnchor.date)} · Kỳ ${getPeriodMonthTitle(model.sourceMonth)}`
-    : model.sourceMonth ? (model.month === COMMON_ELECTRIC_DEDUCTION_START_MONTH && model.sourceMonth === model.month && model.previous === COMMON_ELECTRIC_DEDUCTION_BASE_READING
-    ? `Mốc khởi đầu ${fmtDate(model.sourceMonth)}` : `Mốc từ kỳ ${getPeriodMonthTitle(model.sourceMonth)}`)
-    : model.saved ? 'Số cũ trên bill đã lưu · Không có kỳ nguồn' : 'Chưa có mốc đã xác minh';
+  const source = model.sourceDate ? `Ghi số: ${fmtDate(model.sourceDate)}`
+    : model.previous == null ? 'Chưa có mốc đã xác minh' : 'Chưa có ngày ghi số';
   const missing = model.missing.map(month => getPeriodMonthTitle(month).replace(/^THÁNG\s+/i, ''));
   const missingLabel = `${missing.slice(0, 6).join(', ')}${missing.length > 6 ? ` và ${missing.length - 6} kỳ nữa` : ''}`;
   const manual = model.previous == null && !model.blocked && !lockDisabledAttr;
@@ -3762,18 +3804,18 @@ function renderCommonElectricDeductionForm(id, model, lockDisabledAttr, bill) {
     <div class="common-electric-title">Điện dùng chung P9</div>
     <div class="common-electric-status" id="bCommonElecStatus-${key}" data-state="${model.saved ? 'saved' : 'missing'}" role="status">${model.saved ? 'Đã chốt điện chung' : 'Chưa chốt điện chung'}</div>
     ${missing.length ? `<div class="common-electric-alert">Kỳ trước chưa xác nhận điện chung: ${esc(missingLabel)}.</div>` : ''}
-    ${rolled ? `<div class="common-electric-source">Đã tính dồn từ mốc kỳ ${esc(getPeriodMonthTitle(model.sourceMonth))}.</div>` : ''}
+    ${rolled ? '<div class="common-electric-source">Đã tính dồn từ lần ghi số trước.</div>' : ''}
     ${model.blocked && !model.coveredBy ? `<div class="common-electric-alert">${esc(model.blocked)}</div>` : ''}
     ${!model.saved && Number(bill?.deduction_amount || 0) > 0 ? '<div class="common-electric-alert">Bill đã có khấu trừ nhập tay. Kiểm tra để không trừ điện chung hai lần.</div>' : ''}
     <input type="hidden" id="bCommonElecAmount-${key}" value="${esc(model.amount)}">
     <div class="common-electric-grid">
       <div class="form-group"><label for="bCommonElecPrev-${key}">Số cũ (kWh)</label><input class="form-input" id="bCommonElecPrev-${key}" value="${esc(model.previous ?? '')}" readonly><div class="common-electric-source">${esc(source)}</div></div>
-      <div class="form-group"><label for="bCommonElecCur-${key}">Số mới (kWh)</label><input type="number" inputmode="decimal" step="0.01" min="0" class="form-input" id="bCommonElecCur-${key}" value="${esc(model.current)}" placeholder="Nhập số mới" oninput="updateCommonElectricDeductionDraft(${eventArg},true)" ${frozen}></div>
+      <div class="form-group"><label for="bCommonElecCur-${key}">Số mới (kWh)</label><input type="number" inputmode="decimal" step="0.01" min="0" class="form-input" id="bCommonElecCur-${key}" value="${esc(model.current)}" placeholder="Nhập số mới" oninput="updateCommonElectricDeductionDraft(${eventArg},true,true)" ${frozen}><div class="common-electric-source" id="bCommonElecRecordedOn-${key}">${model.saved?.readingDate ? esc(`Ghi số: ${fmtDate(model.saved.readingDate)}`) : ''}</div></div>
       <div class="form-group"><label for="bCommonElecPrice-${key}">Đơn giá (đ/kWh)</label><input type="number" inputmode="numeric" min="1" step="1" class="form-input" id="bCommonElecPrice-${key}" value="${esc(model.price)}" oninput="updateCommonElectricDeductionDraft(${eventArg},true)" ${frozen}></div>
     </div>
     ${manual ? `<div class="common-electric-grid common-electric-anchor">
       <div class="form-group"><label for="bCommonElecAnchor-${key}">Mốc cũ đã đối chiếu</label><input type="number" inputmode="decimal" min="0" step="0.01" class="form-input" id="bCommonElecAnchor-${key}" oninput="updateCommonElectricDeductionDraft(${eventArg},true)"></div>
-      <div class="form-group"><label for="bCommonElecAnchorMonth-${key}">Kỳ của mốc cũ</label><input type="month" class="form-input" id="bCommonElecAnchorMonth-${key}" oninput="updateCommonElectricDeductionDraft(${eventArg},true)"></div>
+      <div class="form-group"><label for="bCommonElecAnchorDate-${key}">Ngày ghi số cũ</label><input type="date" max="${getCommonElectricEntryDate()}" class="form-input" id="bCommonElecAnchorDate-${key}" oninput="updateCommonElectricDeductionDraft(${eventArg},true)"></div>
     </div>` : ''}
     <div class="common-electric-preview" id="bCommonElecPreview-${key}"></div>
     <label class="common-electric-check"><input type="checkbox" id="bCommonElecDone-${key}" data-locked="${frozen ? '1' : '0'}" ${model.saved ? 'checked' : ''} ${frozen} onchange="updateCommonElectricDeductionDraft(${eventArg})"><span>Cộng vào khấu trừ</span></label>
@@ -3892,9 +3934,10 @@ function saveBillingDraft(roomId, month) {
     ...(commonElectric ? { p9Meter: {
       key: commonElectric.draftKey,
       current: document.getElementById(`bCommonElecCur-${roomId}`)?.value ?? '',
+      recordedOn: document.getElementById(`bCommonElecCur-${roomId}`)?.dataset.recordedOn ?? '',
       price: document.getElementById(`bCommonElecPrice-${roomId}`)?.value ?? '',
       anchor: document.getElementById(`bCommonElecAnchor-${roomId}`)?.value ?? '',
-      anchorMonth: document.getElementById(`bCommonElecAnchorMonth-${roomId}`)?.value ?? '',
+      anchorDate: document.getElementById(`bCommonElecAnchorDate-${roomId}`)?.value ?? '',
       done: !!document.getElementById(`bCommonElecDone-${roomId}`)?.checked
     } } : {}),
     extraNote: document.getElementById(`bExtraNote-${roomId}`)?.value ?? '',
@@ -3924,10 +3967,11 @@ function loadBillingDraft(roomId, month) {
     if (document.getElementById(`bDeductNote-${roomId}`) && !document.getElementById(`bDeductNote-${roomId}`).value) document.getElementById(`bDeductNote-${roomId}`).value = d.deductNote ?? '';
     const commonElectric = window._billingMonthContextMap?.[roomId]?.commonElectric;
     if (commonElectric && !commonElectric.blocked && d.p9Meter?.key === commonElectric.draftKey) {
-      for (const [suffix, field] of [['Cur', 'current'], ['Price', 'price'], ['Anchor', 'anchor'], ['AnchorMonth', 'anchorMonth']]) {
+      for (const [suffix, field] of [['Cur', 'current'], ['Price', 'price'], ['Anchor', 'anchor'], ['AnchorDate', 'anchorDate']]) {
         const input = document.getElementById(`bCommonElec${suffix}-${roomId}`);
         if (input) input.value = d.p9Meter[field];
       }
+      document.getElementById(`bCommonElecCur-${roomId}`).dataset.recordedOn = d.p9Meter.recordedOn || '';
       document.getElementById(`bCommonElecDone-${roomId}`).checked = d.p9Meter.done;
     }
     if (document.getElementById(`bExtraNote-${roomId}`) && !document.getElementById(`bExtraNote-${roomId}`).value) document.getElementById(`bExtraNote-${roomId}`).value = d.extraNote ?? '';
@@ -12418,7 +12462,7 @@ async function renderBillImageAsset(roomId, tenantId, month) {
               <tr>
                 <td style="padding:10px 12px;border-top:2px solid #FFD1B5;border-right:2px solid #FFD1B5;vertical-align:top">
                   <div style="font-weight:900;color:#1F2937;font-size:15px">Khấu trừ</div>
-                  <div style="margin-top:4px;font-size:13px;color:#4B5563">${bill.deduction_note || 'Không có ghi chú khấu trừ'}</div>
+                  <div style="margin-top:4px;font-size:13px;color:#4B5563">${(canUseCommonElectricDeduction(room, month) ? esc(formatCommonElectricBillNote(bill)) : bill.deduction_note) || 'Không có ghi chú khấu trừ'}</div>
                 </td>
                 <td style="padding:10px 14px;border-top:2px solid #FFD1B5;text-align:center;font-size:15px;color:#4B5563">${bill.deduction_amount ? `- ${fmt(bill.deduction_amount || 0)}` : fmt(0)}</td>
               </tr>
