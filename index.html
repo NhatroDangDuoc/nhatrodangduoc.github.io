@@ -1291,6 +1291,16 @@ body.mobile-app .save-float{bottom:96px;right:16px}
 .evn-batch-actions .btn{justify-content:center;min-height:44px;border-radius:8px;white-space:normal;line-height:1.4;max-width:100%}
 .evn-batch-remove:disabled{opacity:.55;cursor:not-allowed}
 .evn-batch-heading:focus-visible,.evn-batch-remove:focus-visible{outline:2px solid var(--gold);outline-offset:3px}
+.evn-history{margin-top:16px;border-top:1px solid var(--border);padding:8px 0 0;min-width:0}
+.evn-history summary{min-height:44px;align-content:center;cursor:pointer;overflow-wrap:anywhere}
+.evn-history-summary,.evn-history-room{font-weight:700}
+.evn-history ul{list-style:none;margin:0;padding:0;min-width:0}
+.evn-history-row{display:grid;grid-template-columns:64px minmax(0,1fr);gap:8px 12px;padding:9px 0;border-top:1px solid var(--border);font-size:13px}
+.evn-history-item{overflow-wrap:anywhere}
+.evn-history-item+.evn-history-item{margin-top:8px}
+.evn-history-money{color:var(--text2);font-size:12px}
+.evn-history-preview img{display:block;max-width:100%;max-height:400px;margin:4px 0 8px;object-fit:contain}
+.evn-history-preview img[hidden]{display:none}
 @media(min-width:900px){.evn-batch-row{grid-template-columns:64px minmax(120px,1fr) minmax(130px,.8fr) minmax(140px,.8fr) minmax(190px,1.3fr) 44px}.evn-batch-fields{display:contents}.evn-batch-remove{grid-column:6;grid-row:1}.evn-batch-feedback{grid-column:5;grid-row:1}.evn-batch-actions .btn{flex:none}}
 @media(max-width:430px){.evn-batch-body{padding:0 12px 12px}.evn-batch-heading{padding:14px 12px}.evn-batch-actions .btn{width:100%}}
 </style>
@@ -10845,6 +10855,83 @@ function previewBillingEvnSelection(roomId) {
   el.innerHTML = `<div class="file-current-preview"><img src="${localUrl}" alt="Bill EVN" style="width:84px;height:84px;object-fit:cover;border-radius:12px;border:1px solid var(--border)"><div class="file-current-meta"><div class="file-current-name">${esc(file.name || 'Bill EVN vừa chọn')}</div><div class="file-current-sub">File vừa chọn, bấm Lưu bill để ghi vào database.</div></div></div>`;
 }
 
+function renderEvnAttachmentHistory(month) {
+  const snapshot = window._billingEvnHistory;
+  let summary = 'Lịch sử ảnh EVN';
+  let content = '<p class="evn-batch-meta">Chưa tải dữ liệu bill của kỳ này.</p>';
+  if (snapshot?.month === month) {
+    if (!snapshot.bills) {
+      content = '<p class="evn-batch-warning">Không đọc được bill của kỳ. Tải lại dữ liệu để kiểm tra ảnh.</p>';
+    } else {
+      const billsByRoom = new Map();
+      let attached = 0;
+      snapshot.bills.forEach((bill, index) => {
+        const list = billsByRoom.get(bill.room_id) || [];
+        const hasImage = !!String(bill.evn_bill_image_url || '').trim();
+        if (hasImage) attached++;
+        list.push({ bill, index, hasImage });
+        billsByRoom.set(bill.room_id, list);
+      });
+      summary += ` · ${attached}/${snapshot.bills.length} bill có ảnh`;
+      const rooms = new Map(Object.values(window._billingMonthContextMap || {}).filter(ctx => ctx.month === month)
+        .map(ctx => [ctx.room.id, ctx.room.room_number]));
+      for (const roomId of billsByRoom.keys()) {
+        if (!rooms.has(roomId)) rooms.set(roomId, '?');
+      }
+      const rows = [...rooms.entries()].sort((a, b) => String(a[1]).localeCompare(String(b[1]), 'vi', { numeric: true })).map(([roomId, number]) => {
+        const group = billsByRoom.get(roomId) || [];
+        const items = group.length ? group.map(({ bill, index, hasImage }) => `<li class="evn-history-item">
+          <div class="evn-history-money">${bill.electricity_amount == null ? 'Chưa có tiền điện' : esc(fmt(bill.electricity_amount))}${bill.status === 'paid' ? ' · Đã thu tiền' : ''}</div>
+          ${hasImage ? `<details class="evn-history-preview" ontoggle="loadEvnAttachmentHistoryImage(this,${jsArg(month)},${index})">
+            <summary aria-label="Xem ảnh EVN phòng ${esc(number)}">Xem ảnh: ${esc(getFriendlyEvnFileName(String(bill.evn_bill_image_url).split(/[?#]/, 1)[0], roomId, month))}</summary>
+            <p class="evn-batch-meta" role="status"></p><img hidden alt="Ảnh EVN phòng ${esc(number)}">
+          </details>` : '<div class="evn-batch-error">Thiếu ảnh EVN</div>'}
+        </li>`).join('') : '<li class="evn-history-item evn-history-money">Chưa có bill</li>';
+        return `<li class="evn-history-row"><div class="evn-history-room">Phòng ${esc(number)}</div><div>
+          ${group.length > 1 ? '<div class="evn-batch-warning">Có nhiều bill trong kỳ. Kiểm tra từng ảnh.</div>' : ''}
+          <ul>${items}</ul>
+        </div></li>`;
+      }).join('');
+      content = rows ? `<ul>${rows}</ul>` : '<p class="evn-batch-meta">Kỳ này chưa có bill.</p>';
+    }
+  }
+  return `<details class="evn-history" open><summary class="evn-history-summary">${esc(summary)}</summary>${content}</details>`;
+}
+
+async function loadEvnAttachmentHistoryImage(panel, month, index) {
+  if (!panel.open || panel.dataset.state === 'ready' || panel.dataset.state === 'loading') return;
+  const snapshot = window._billingEvnHistory;
+  if (snapshot?.month !== month || getSelectedBillingCycleStart() !== month) return;
+  const bill = snapshot.bills?.[index];
+  if (!bill?.evn_bill_image_url) return;
+  const status = panel.querySelector('[role="status"]');
+  const img = panel.querySelector('img');
+  if (!status || !img) return;
+  panel.dataset.state = 'loading';
+  status.textContent = 'Đang tải ảnh EVN…';
+  const fail = () => {
+    img.hidden = true;
+    panel.dataset.state = 'error';
+    status.textContent = 'Không mở được ảnh EVN đang gắn. Tải lại dữ liệu rồi thử lại.';
+  };
+  let url = '';
+  try {
+    url = await resolveFileUrl(bill.evn_bill_image_url);
+  } catch (error) {}
+  if (!panel.isConnected || window._billingEvnHistory !== snapshot || getSelectedBillingCycleStart() !== month) {
+    panel.dataset.state = '';
+    return;
+  }
+  if (!/^https?:\/\//i.test(url)) { fail(); return; }
+  img.onload = () => {
+    img.hidden = false;
+    panel.dataset.state = 'ready';
+    status.textContent = '';
+  };
+  img.onerror = fail;
+  img.src = url;
+}
+
 // EVN_BATCH_START - OCR only fills form drafts; all writes stay in saveBillRoom.
 const EVN_BATCH_MAX_FILES = 20;
 const EVN_BATCH_AMOUNT_MIN = 50000;
@@ -11436,6 +11523,7 @@ function renderEvnBatch() {
         ${sameMonth && editable ? '<button class="btn btn-primary" type="button" id="evnBatchSave" onclick="saveEvnBatch(false)">Xác nhận và lưu</button><button class="btn btn-outline" type="button" id="evnBatchRetry" onclick="saveEvnBatch(true)" hidden>Thử lại các dòng lỗi</button>' : ''}
         ${evnBatchState.rows.length ? `<button class="btn btn-outline" type="button" onclick="clearEvnBatch()" ${frozen ? 'disabled' : ''}>Bỏ lượt này</button>` : ''}
       </div>
+      ${renderEvnAttachmentHistory(month)}
     </div>
   </details>`;
   const panel = document.getElementById('evnBatchPanel');
@@ -11821,6 +11909,7 @@ async function loadBillingMonth() {
   }))).filter(Boolean);
   window._billingMonthContexts = contexts;
   window._billingMonthContextMap = Object.fromEntries(contexts.map(ctx => [ctx.room.id, ctx]));
+  window._billingEvnHistory = { month, bills: !billsRes.error && Array.isArray(billsRes.data) ? bills : null };
   renderBillingSummary(month, contexts, fullOccupancyBase);
 
   let html = '';
