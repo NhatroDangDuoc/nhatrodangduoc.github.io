@@ -649,6 +649,15 @@ textarea.form-input{resize:vertical;min-height:108px}
 .common-electric-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
 .common-electric-preview{margin-top:10px;font-size:12px;color:var(--text2);line-height:1.45;min-height:18px}
 .common-electric-preview strong{color:var(--text)}
+.common-electric-status{font-size:13px;font-weight:800;margin-bottom:8px;color:var(--danger)}
+.common-electric-status[data-state="saved"]{color:var(--success)}
+.common-electric-status[data-state="draft"]{color:var(--warning)}
+.common-electric-alert,.common-electric-source{font-size:12px;line-height:1.5;overflow-wrap:anywhere}
+.common-electric-alert{color:var(--danger);margin-bottom:8px;font-weight:700}
+.common-electric-source{color:var(--text2);margin:4px 0 8px}
+.common-electric-check{display:flex;align-items:center;min-height:44px;gap:8px;font-size:13px;font-weight:700}
+.common-electric-check input{width:18px;height:18px;accent-color:var(--success)}
+.common-electric-header-warning{color:var(--danger);font-size:12px;font-weight:800}
 .billing-file-preview{margin-top:8px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .billing-file-hint{font-size:12px;color:var(--text2)}
 .money-input-preview{margin-top:6px;font-size:12px;color:var(--text2);font-weight:750;min-height:18px}
@@ -1274,6 +1283,7 @@ body.mobile-app .save-float{bottom:96px;right:16px}
 .evn-batch-error{color:var(--danger)}
 .evn-batch-ocr-tools{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px}
 .evn-batch-ocr-detail{font-size:12px;color:var(--text2);margin:0 0 6px;overflow-wrap:anywhere}
+.evn-batch-ocr-detail.evn-batch-error{color:var(--danger)}
 .evn-batch-ack{display:flex;align-items:flex-start;gap:8px;min-height:44px;padding:8px 0;color:var(--text);font-size:13px;line-height:1.5}
 .evn-batch-ack[hidden]{display:none}
 .evn-batch-ack input{width:20px;height:20px;margin-top:1px;flex:none;accent-color:var(--gold)}
@@ -2140,6 +2150,8 @@ const DEFAULT_YEAR_FRAME_CONFIG = {
 const COMMON_ELECTRIC_DEDUCTION_ROOM_NUMBER = '9';
 const COMMON_ELECTRIC_DEDUCTION_START_MONTH = '2026-05-01';
 const COMMON_ELECTRIC_DEDUCTION_BASE_READING = 277;
+// Owner-confirmed reading already settled outside the app; never rewrite the source bill.
+const COMMON_ELECTRIC_DEDUCTION_VERIFIED_ANCHOR = { month: '2026-10-01', date: '2026-11-03', reading: 2427 };
 const COMMON_ELECTRIC_DEDUCTION_DEFAULT_PRICE = 2500;
 const COMMON_ELECTRIC_DEDUCTION_PREFIX = 'Điện dùng chung';
 
@@ -3552,26 +3564,87 @@ function formatKwh(value) {
   return Number(value || 0).toLocaleString('vi-VN', { maximumFractionDigits: 2 });
 }
 
+const COMMON_ELECTRIC_NOTE_PATTERN = /Điện dùng chung:\s*([\d.,]+)\s*(?:→|->)\s*([\d.,]+)\s*=\s*([\d.,]+)\s*kWh\s*[×x]\s*([\d.,]+)đ?\s*=\s*([\d.,]+)đ?(?: \(Mốc: (\d{4}-(?:0[1-9]|1[0-2])-01)\))?/i;
+
 function parseCommonElectricDeductionNote(note = '') {
-  const pattern = /Điện dùng chung:\s*([\d.,]+)\s*(?:→|->)\s*([\d.,]+)\s*=\s*([\d.,]+)\s*kWh\s*[×x]\s*([\d.,]+)đ?\s*=\s*([\d.,]+)đ?/i;
-  const match = String(note || '').match(pattern);
+  const match = String(note || '').match(COMMON_ELECTRIC_NOTE_PATTERN);
   if (!match) return null;
   return {
     previous: parseVietnameseNumber(match[1]),
     current: parseVietnameseNumber(match[2]),
     usage: parseVietnameseNumber(match[3]),
     price: parseVietnameseNumber(match[4]),
-    amount: parseVietnameseNumber(match[5])
+    amount: parseVietnameseNumber(match[5]),
+    sourceMonth: match[6] || ''
   };
 }
 
-function getCommonElectricDeductionDefaults(bill = null) {
-  const parsed = parseCommonElectricDeductionNote(bill?.deduction_note || '');
+function getSavedCommonElectricDeduction(bill) {
+  const parsed = parseCommonElectricDeductionNote(bill?.deduction_note);
+  if (!parsed || bill.deduction_amount == null || !Number.isFinite(Number(bill.deduction_amount)) || Number(bill.deduction_amount) < parsed.amount) return null;
+  const { previous, current, usage, price, amount } = parsed;
+  if (previous < 0 || current < previous || !Number.isSafeInteger(price) || price <= 0 || !Number.isSafeInteger(amount) || amount < 0) return null;
+  // Legacy display rounded the meter figures to two decimals before writing the note.
+  if (Math.abs(current - previous - usage) > .011 || Math.abs(amount - usage * price) > price * .005 + 1) return null;
+  return parsed;
+}
+
+async function fetchCommonElectricHistory(roomId) {
+  try {
+    const { data, error } = await sb.from('monthly_bills').select('billing_month,deduction_note,deduction_amount')
+      .eq('room_id', roomId).gte('billing_month', COMMON_ELECTRIC_DEDUCTION_START_MONTH).order('billing_month');
+    return !error && Array.isArray(data) && data.length < 1000 ? data : null;
+  } catch (error) {
+    return null;
+  }
+}
+
+function getCommonElectricDeductionDefaults(bill, month, history) {
+  const saved = getSavedCommonElectricDeduction(bill);
+  const months = new Map();
+  for (const row of history || []) {
+    const key = String(row.billing_month || '');
+    if (!/^\d{4}-(?:0[1-9]|1[0-2])-01$/.test(key) || key < COMMON_ELECTRIC_DEDUCTION_START_MONTH) continue;
+    const reading = getSavedCommonElectricDeduction(row);
+    if (reading) {
+      const matches = months.get(key) || [];
+      matches.push(reading);
+      months.set(key, matches);
+    }
+  }
+  const previousMonths = [...months.keys()].filter(key => key < month).sort();
+  const anchor = COMMON_ELECTRIC_DEDUCTION_VERIFIED_ANCHOR;
+  const useAnchor = anchor.month < month && anchor.month >= (previousMonths.at(-1) || '');
+  const latestMonth = useAnchor ? anchor.month : previousMonths.at(-1) || '';
+  const readings = months.get(latestMonth) || [];
+  const ambiguous = !useAnchor && readings.some(reading => reading.current !== readings[0].current);
+  const latest = useAnchor ? { current: anchor.reading } : !ambiguous ? readings[0] : null;
+  const belowAnchor = anchor.month < latestMonth && latest?.current < anchor.reading;
+  const seed = history !== null && month === COMMON_ELECTRIC_DEDUCTION_START_MONTH;
+  const previous = saved?.previous ?? latest?.current ?? (seed ? COMMON_ELECTRIC_DEDUCTION_BASE_READING : null);
+  const sourceMonth = saved
+    ? (saved.sourceMonth && saved.sourceMonth <= month ? saved.sourceMonth : latest?.current === saved.previous ? latestMonth : '')
+    : latest ? latestMonth : seed ? COMMON_ELECTRIC_DEDUCTION_START_MONTH : '';
+  const missing = [];
+  const coveredBy = !saved ? [...months.keys()].filter(key => key > month).sort().find(key =>
+    months.get(key).some(reading => reading.sourceMonth && reading.sourceMonth < month)) || '' : '';
+  if (history !== null && !saved && !coveredBy) {
+    for (let key = latestMonth && !ambiguous ? getNextCycleStart(latestMonth) : COMMON_ELECTRIC_DEDUCTION_START_MONTH;
+      key < month; key = getNextCycleStart(key)) missing.push(key);
+  }
+  const future = [...months.keys()].some(key => key > month);
+  const sameMonthReadings = months.get(month) || [];
+  const blocked = history === null ? 'Không đọc được lịch sử điện P9. Tải lại dữ liệu trước khi chốt.'
+    : sameMonthReadings.some(reading => reading.current !== sameMonthReadings[0].current) ? 'Kỳ này có nhiều mốc điện P9 khác nhau. Cần đối chiếu lịch sử.'
+    : future ? 'Đã có mốc điện ở kỳ sau. Không đổi mốc kỳ cũ tại đây.'
+      : !saved && belowAnchor ? 'Mốc điện P9 trên bill gần nhất thấp hơn mốc đã đối chiếu. Kiểm tra trước khi chốt.'
+      : !saved && ambiguous ? 'Kỳ trước có nhiều mốc điện P9 khác nhau. Cần đối chiếu lịch sử.' : '';
   return {
-    previous: parsed?.previous ?? COMMON_ELECTRIC_DEDUCTION_BASE_READING,
-    current: parsed?.current ?? '',
-    price: parsed?.price ?? COMMON_ELECTRIC_DEDUCTION_DEFAULT_PRICE,
-    amount: parsed?.amount ?? 0
+    month, previous, sourceMonth, saved, missing, blocked, coveredBy, verifiedAnchor: !saved && useAnchor ? anchor : null,
+    current: saved?.current ?? '',
+    price: saved?.price ?? COMMON_ELECTRIC_DEDUCTION_DEFAULT_PRICE,
+    amount: saved?.amount ?? 0,
+    draftKey: JSON.stringify([previous, sourceMonth, saved?.current, saved?.price, saved?.amount, blocked, coveredBy])
   };
 }
 
@@ -3582,27 +3655,38 @@ function getOtherDeductionAmountFromBill(bill = null, commonElectricDefaults = n
 }
 
 function getCommonElectricDeductionInput(roomId) {
-  const previous = getInputNumberOrNull(`bCommonElecPrev-${roomId}`);
+  const ctx = window._billingMonthContextMap?.[roomId];
+  const defaults = ctx?.commonElectric;
+  if (!defaults || defaults.blocked) return { ok: false, message: defaults?.blocked || 'Chưa tải được mốc điện P9.' };
+  const manualMonth = document.getElementById(`bCommonElecAnchorMonth-${roomId}`)?.value || '';
+  const previous = defaults.previous ?? getInputNumberOrNull(`bCommonElecAnchor-${roomId}`);
   const current = getInputNumberOrNull(`bCommonElecCur-${roomId}`);
-  const price = readMoneyInputValue(`bCommonElecPrice-${roomId}`) || COMMON_ELECTRIC_DEDUCTION_DEFAULT_PRICE;
-  if (previous === null || current === null) return { ok: false, message: 'Nhập đủ số cũ và số mới của điện dùng chung.' };
+  const price = Number(document.getElementById(`bCommonElecPrice-${roomId}`)?.value || 0);
+  const sourceMonth = defaults.previous == null ? `${manualMonth}-01` : defaults.sourceMonth;
+  if (previous == null || previous < 0 || (defaults.previous == null && (!/^\d{4}-(?:0[1-9]|1[0-2])$/.test(manualMonth) || sourceMonth >= ctx.month))) {
+    return { ok: false, message: 'Chưa có mốc: nhập số cũ đã đối chiếu và chọn kỳ trước để dùng làm mốc.' };
+  }
+  if (current == null) return { ok: false, message: 'Chưa nhập số mới.' };
+  if ([previous, current].some(value => Math.abs(value * 100 - Math.round(value * 100)) > .000001 || !Number.isSafeInteger(Math.round(value * 100)))) {
+    return { ok: false, message: 'Chỉ nhập tối đa 2 số lẻ cho chỉ số kWh.' };
+  }
   if (current < previous) return { ok: false, message: `Số mới không được nhỏ hơn số cũ (${current} < ${previous}).` };
-  if (price <= 0) return { ok: false, message: 'Đơn giá điện dùng chung phải lớn hơn 0.' };
-  const usage = current - previous;
+  if (!Number.isSafeInteger(price) || price <= 0) return { ok: false, message: 'Đơn giá phải là số nguyên lớn hơn 0.' };
+  const usage = (Math.round(current * 100) - Math.round(previous * 100)) / 100;
   const amount = Math.round(usage * price);
-  return { ok: true, previous, current, price, usage, amount };
+  if (!Number.isSafeInteger(amount)) return { ok: false, message: 'Số tiền vượt giới hạn. Kiểm tra lại số mới và đơn giá.' };
+  return { ok: true, previous, current, price, usage, amount, sourceMonth };
 }
 
 function buildCommonElectricDeductionNote(info) {
-  return `${COMMON_ELECTRIC_DEDUCTION_PREFIX}: ${formatKwh(info.previous)} → ${formatKwh(info.current)} = ${formatKwh(info.usage)} kWh × ${fmt(info.price)} = ${fmt(info.amount)}`;
+  return `${COMMON_ELECTRIC_DEDUCTION_PREFIX}: ${formatKwh(info.previous)} → ${formatKwh(info.current)} = ${formatKwh(info.usage)} kWh × ${fmt(info.price)} = ${fmt(info.amount)}${info.sourceMonth ? ` (Mốc: ${info.sourceMonth})` : ''}`;
 }
 
 function mergeCommonElectricDeductionNote(existingNote = '', commonNote = '') {
   const cleanExisting = String(existingNote || '').trim();
   if (!cleanExisting) return commonNote;
-  const pattern = /Điện dùng chung:\s*[\d.,]+\s*(?:→|->)\s*[\d.,]+\s*=\s*[\d.,]+\s*kWh\s*[×x]\s*[\d.,]+đ?\s*=\s*[\d.,]+đ?/i;
-  if (pattern.test(cleanExisting)) {
-    return cleanExisting.replace(pattern, commonNote);
+  if (COMMON_ELECTRIC_NOTE_PATTERN.test(cleanExisting)) {
+    return cleanExisting.replace(COMMON_ELECTRIC_NOTE_PATTERN, commonNote);
   }
   return `${cleanExisting} | ${commonNote}`;
 }
@@ -3610,30 +3694,90 @@ function mergeCommonElectricDeductionNote(existingNote = '', commonNote = '') {
 function previewCommonElectricDeduction(roomId) {
   const el = document.getElementById(`bCommonElecPreview-${roomId}`);
   if (!el) return;
+  const defaults = window._billingMonthContextMap?.[roomId]?.commonElectric;
+  const check = document.getElementById(`bCommonElecDone-${roomId}`);
+  const amount = document.getElementById(`bCommonElecAmount-${roomId}`);
+  const status = document.getElementById(`bCommonElecStatus-${roomId}`);
   const info = getCommonElectricDeductionInput(roomId);
-  if (!info.ok) {
-    el.textContent = info.message;
-    return;
-  }
-  el.innerHTML = `<strong>${formatKwh(info.usage)} kWh</strong> × ${fmt(info.price)} = <strong>${fmt(info.amount)}</strong>`;
+  const edited = hasCommonElectricDraftChange(roomId, defaults);
+  const verified = !!defaults?.saved && !edited;
+  check.disabled = check.dataset.locked === '1' || !info.ok || verified;
+  if (verified || !info.ok) check.checked = verified;
+  const pending = info.ok && edited && check.checked;
+  amount.value = String(pending ? info.amount : defaults?.amount || 0);
+  const shown = info.ok && !verified ? info : defaults?.saved;
+  el.textContent = shown ? `${formatKwh(shown.usage)} kWh × ${fmt(shown.price)} = ${fmt(shown.amount)}` : info.message;
+  status.dataset.state = verified || defaults?.coveredBy ? 'saved' : pending ? 'draft' : 'missing';
+  status.textContent = verified ? 'Đã chốt điện chung' : defaults?.coveredBy ? `Đã dồn vào kỳ ${getPeriodMonthTitle(defaults.coveredBy)}`
+    : pending ? 'Đã xác nhận · Chờ lưu bill' : 'Chưa chốt điện chung';
 }
 
-function applyCommonElectricDeduction(roomId, month) {
-  const info = getCommonElectricDeductionInput(roomId);
-  if (!info.ok) {
-    toast(info.message, 'warning');
-    return;
-  }
-  const commonAmountInput = document.getElementById(`bCommonElecAmount-${roomId}`);
-  const noteInput = document.getElementById(`bDeductNote-${roomId}`);
-  if (!commonAmountInput || !noteInput) return;
-  const note = buildCommonElectricDeductionNote(info);
-  commonAmountInput.value = String(info.amount);
-  noteInput.value = mergeCommonElectricDeductionNote(noteInput.value, note);
+function hasCommonElectricDraftChange(roomId, defaults) {
+  if (!defaults) return false;
+  const current = document.getElementById(`bCommonElecCur-${roomId}`)?.value || '';
+  if (!current) return !!defaults.saved;
+  const price = document.getElementById(`bCommonElecPrice-${roomId}`)?.value;
+  return !defaults.saved || Number(current) !== defaults.current || Number(price) !== defaults.price;
+}
+
+function updateCommonElectricDeductionDraft(roomId, reset = false) {
+  const check = document.getElementById(`bCommonElecDone-${roomId}`);
+  if (!check) return;
+  if (reset) check.checked = false;
   previewCommonElectricDeduction(roomId);
   calcBillRoom(roomId);
-  saveBillingDraft(roomId, month);
-  toast('Đã cộng điện dùng chung vào tổng khấu trừ P9.');
+}
+
+function getCommonElectricFreeNote(note) {
+  return String(note || '').split(/\s+\|\s+/).map(part => part.replace(COMMON_ELECTRIC_NOTE_PATTERN, '').trim()).filter(Boolean).join(' | ');
+}
+
+function getCommonElectricSavePlan(roomId, ctx, note) {
+  const model = ctx.commonElectric;
+  const edited = hasCommonElectricDraftChange(roomId, model);
+  const priorLine = model.saved ? String(ctx.bill?.deduction_note || '').match(COMMON_ELECTRIC_NOTE_PATTERN)?.[0] || '' : '';
+  if (!edited) return { ok: true, amount: model.amount, note: priorLine ? mergeCommonElectricDeductionNote(note, priorLine) : note };
+  if (!document.getElementById(`bCommonElecDone-${roomId}`)?.checked) {
+    return { ok: false, message: 'P9 có số điện chung chưa xác nhận. Kiểm tra và tick Cộng vào khấu trừ.' };
+  }
+  const info = getCommonElectricDeductionInput(roomId);
+  if (!info.ok) return info;
+  return { ok: true, amount: info.amount, note: mergeCommonElectricDeductionNote(note, buildCommonElectricDeductionNote(info)), applied: true };
+}
+
+function renderCommonElectricDeductionForm(id, model, lockDisabledAttr, bill) {
+  const key = esc(id);
+  const eventArg = jsArg(id);
+  const frozen = lockDisabledAttr || model.blocked ? 'disabled' : '';
+  const source = model.verifiedAnchor
+    ? `Mốc đối chiếu ${fmtDate(model.verifiedAnchor.date)} · Kỳ ${getPeriodMonthTitle(model.sourceMonth)}`
+    : model.sourceMonth ? (model.month === COMMON_ELECTRIC_DEDUCTION_START_MONTH && model.sourceMonth === model.month && model.previous === COMMON_ELECTRIC_DEDUCTION_BASE_READING
+    ? `Mốc khởi đầu ${fmtDate(model.sourceMonth)}` : `Mốc từ kỳ ${getPeriodMonthTitle(model.sourceMonth)}`)
+    : model.saved ? 'Số cũ trên bill đã lưu · Không có kỳ nguồn' : 'Chưa có mốc đã xác minh';
+  const missing = model.missing.map(month => getPeriodMonthTitle(month).replace(/^THÁNG\s+/i, ''));
+  const missingLabel = `${missing.slice(0, 6).join(', ')}${missing.length > 6 ? ` và ${missing.length - 6} kỳ nữa` : ''}`;
+  const manual = model.previous == null && !model.blocked && !lockDisabledAttr;
+  const rolled = model.saved && model.sourceMonth && getNextCycleStart(model.sourceMonth) < model.month;
+  return `<div class="common-electric-helper">
+    <div class="common-electric-title">Điện dùng chung P9</div>
+    <div class="common-electric-status" id="bCommonElecStatus-${key}" data-state="${model.saved ? 'saved' : 'missing'}" role="status">${model.saved ? 'Đã chốt điện chung' : 'Chưa chốt điện chung'}</div>
+    ${missing.length ? `<div class="common-electric-alert">Kỳ trước chưa xác nhận điện chung: ${esc(missingLabel)}.</div>` : ''}
+    ${rolled ? `<div class="common-electric-source">Đã tính dồn từ mốc kỳ ${esc(getPeriodMonthTitle(model.sourceMonth))}.</div>` : ''}
+    ${model.blocked && !model.coveredBy ? `<div class="common-electric-alert">${esc(model.blocked)}</div>` : ''}
+    ${!model.saved && Number(bill?.deduction_amount || 0) > 0 ? '<div class="common-electric-alert">Bill đã có khấu trừ nhập tay. Kiểm tra để không trừ điện chung hai lần.</div>' : ''}
+    <input type="hidden" id="bCommonElecAmount-${key}" value="${esc(model.amount)}">
+    <div class="common-electric-grid">
+      <div class="form-group"><label for="bCommonElecPrev-${key}">Số cũ (kWh)</label><input class="form-input" id="bCommonElecPrev-${key}" value="${esc(model.previous ?? '')}" readonly><div class="common-electric-source">${esc(source)}</div></div>
+      <div class="form-group"><label for="bCommonElecCur-${key}">Số mới (kWh)</label><input type="number" inputmode="decimal" step="0.01" min="0" class="form-input" id="bCommonElecCur-${key}" value="${esc(model.current)}" placeholder="Nhập số mới" oninput="updateCommonElectricDeductionDraft(${eventArg},true)" ${frozen}></div>
+      <div class="form-group"><label for="bCommonElecPrice-${key}">Đơn giá (đ/kWh)</label><input type="number" inputmode="numeric" min="1" step="1" class="form-input" id="bCommonElecPrice-${key}" value="${esc(model.price)}" oninput="updateCommonElectricDeductionDraft(${eventArg},true)" ${frozen}></div>
+    </div>
+    ${manual ? `<div class="common-electric-grid common-electric-anchor">
+      <div class="form-group"><label for="bCommonElecAnchor-${key}">Mốc cũ đã đối chiếu</label><input type="number" inputmode="decimal" min="0" step="0.01" class="form-input" id="bCommonElecAnchor-${key}" oninput="updateCommonElectricDeductionDraft(${eventArg},true)"></div>
+      <div class="form-group"><label for="bCommonElecAnchorMonth-${key}">Kỳ của mốc cũ</label><input type="month" class="form-input" id="bCommonElecAnchorMonth-${key}" oninput="updateCommonElectricDeductionDraft(${eventArg},true)"></div>
+    </div>` : ''}
+    <div class="common-electric-preview" id="bCommonElecPreview-${key}"></div>
+    <label class="common-electric-check"><input type="checkbox" id="bCommonElecDone-${key}" data-locked="${frozen ? '1' : '0'}" ${model.saved ? 'checked' : ''} ${frozen} onchange="updateCommonElectricDeductionDraft(${eventArg})"><span>Cộng vào khấu trừ</span></label>
+  </div>`;
 }
 
 function toast(msg, type = 'success') {
@@ -3739,15 +3883,20 @@ function getBillingDraftStore() {
   return window.__billingDraftStore;
 }
 function saveBillingDraft(roomId, month) {
+  const commonElectric = window._billingMonthContextMap?.[roomId]?.commonElectric;
   const payload = {
     elec: document.getElementById(`bElec-${roomId}`)?.value ?? '',
     extra: document.getElementById(`bExtra-${roomId}`)?.value ?? '',
     deduct: document.getElementById(`bDeduct-${roomId}`)?.value ?? '',
     deductNote: document.getElementById(`bDeductNote-${roomId}`)?.value ?? '',
-    commonElecPrev: document.getElementById(`bCommonElecPrev-${roomId}`)?.value ?? '',
-    commonElecCur: document.getElementById(`bCommonElecCur-${roomId}`)?.value ?? '',
-    commonElecPrice: document.getElementById(`bCommonElecPrice-${roomId}`)?.value ?? '',
-    commonElecAmount: document.getElementById(`bCommonElecAmount-${roomId}`)?.value ?? '',
+    ...(commonElectric ? { p9Meter: {
+      key: commonElectric.draftKey,
+      current: document.getElementById(`bCommonElecCur-${roomId}`)?.value ?? '',
+      price: document.getElementById(`bCommonElecPrice-${roomId}`)?.value ?? '',
+      anchor: document.getElementById(`bCommonElecAnchor-${roomId}`)?.value ?? '',
+      anchorMonth: document.getElementById(`bCommonElecAnchorMonth-${roomId}`)?.value ?? '',
+      done: !!document.getElementById(`bCommonElecDone-${roomId}`)?.checked
+    } } : {}),
     extraNote: document.getElementById(`bExtraNote-${roomId}`)?.value ?? '',
     note: document.getElementById(`bNote-${roomId}`)?.value ?? '',
     deductionDraftVersion: 2,
@@ -3773,10 +3922,14 @@ function loadBillingDraft(roomId, month) {
       document.getElementById(`bDeduct-${roomId}`).value = draftDeduct;
     }
     if (document.getElementById(`bDeductNote-${roomId}`) && !document.getElementById(`bDeductNote-${roomId}`).value) document.getElementById(`bDeductNote-${roomId}`).value = d.deductNote ?? '';
-    if (document.getElementById(`bCommonElecPrev-${roomId}`) && d.commonElecPrev !== '') document.getElementById(`bCommonElecPrev-${roomId}`).value = d.commonElecPrev ?? '';
-    if (document.getElementById(`bCommonElecCur-${roomId}`) && d.commonElecCur !== '') document.getElementById(`bCommonElecCur-${roomId}`).value = d.commonElecCur ?? '';
-    if (document.getElementById(`bCommonElecPrice-${roomId}`) && d.commonElecPrice !== '') document.getElementById(`bCommonElecPrice-${roomId}`).value = d.commonElecPrice ?? '';
-    if (document.getElementById(`bCommonElecAmount-${roomId}`) && d.commonElecAmount !== '') document.getElementById(`bCommonElecAmount-${roomId}`).value = d.commonElecAmount ?? '';
+    const commonElectric = window._billingMonthContextMap?.[roomId]?.commonElectric;
+    if (commonElectric && !commonElectric.blocked && d.p9Meter?.key === commonElectric.draftKey) {
+      for (const [suffix, field] of [['Cur', 'current'], ['Price', 'price'], ['Anchor', 'anchor'], ['AnchorMonth', 'anchorMonth']]) {
+        const input = document.getElementById(`bCommonElec${suffix}-${roomId}`);
+        if (input) input.value = d.p9Meter[field];
+      }
+      document.getElementById(`bCommonElecDone-${roomId}`).checked = d.p9Meter.done;
+    }
     if (document.getElementById(`bExtraNote-${roomId}`) && !document.getElementById(`bExtraNote-${roomId}`).value) document.getElementById(`bExtraNote-${roomId}`).value = d.extraNote ?? '';
     if (document.getElementById(`bNote-${roomId}`) && !document.getElementById(`bNote-${roomId}`).value) document.getElementById(`bNote-${roomId}`).value = d.note ?? '';
   } catch(e) {}
@@ -10652,6 +10805,8 @@ function previewBillingEvnSelection(roomId) {
 const EVN_BATCH_MAX_FILES = 20;
 const EVN_BATCH_AMOUNT_MIN = 50000;
 const EVN_BATCH_AMOUNT_MAX = 5000000;
+const EVN_OCR_MULTIPLE_MESSAGE = 'Ảnh tổng hoặc ảnh quá dài. Không lưu vào một phòng; chọn ảnh riêng cho từng phòng.';
+const EVN_OCR_MAX_ASPECT = 4.5;
 const evnBatchState = { month: '', rows: [], nextId: 1, open: false, busy: false, notice: '', hasRun: false, ocrJob: null };
 
 function parseEvnBatchMoney(raw) {
@@ -10722,13 +10877,15 @@ function parseEvnOcrText(text) {
     code: fields.code.size === 1 ? [...fields.code][0] : '',
     amount: fields.amount.size === 1 ? [...fields.amount][0] : null,
     cycleStart: fields.cycleStart.size === 1 ? [...fields.cycleStart][0] : '',
-    conflicts: Object.keys(fields).filter(field => fields[field].size > 1)
+    conflicts: Object.keys(fields).filter(field => fields[field].size > 1),
+    ...(fields.code.size > 1 || lines.some(line => /^(?:hoa don|invoice|bill)\s+#?(?:[2-9]|\d{2,})(?:\s*[:.]|\s*$)/.test(line)) ? { multiple: true } : {})
   };
 }
 // EVN_OCR_PARSE_END
 
 function mergeEvnOcrReadings(readings) {
   const result = { code: '', amount: null, cycleStart: '', conflicts: [] };
+  if (readings.some(reading => reading.multiple)) result.multiple = true;
   for (const field of ['code', 'amount', 'cycleStart']) {
     const values = new Set(readings.map(reading => reading[field]).filter(value => value !== '' && value != null));
     if (values.size > 1 || readings.some(reading => reading.conflicts.includes(field))) result.conflicts.push(field);
@@ -10765,6 +10922,11 @@ function matchEvnOcrRoom(code, rooms, eligible) {
 }
 
 function applyEvnOcrDraft(row, result, month) {
+  if (result.multiple) {
+    row.ocr = { multiple: true, note: EVN_OCR_MULTIPLE_MESSAGE };
+    row.ackOcr = false;
+    return;
+  }
   const match = matchEvnOcrRoom(result.code, appData.rooms, getEvnBatchRooms(month).eligible);
   const problems = [];
   if (match.note) problems.push(match.note);
@@ -10772,7 +10934,7 @@ function applyEvnOcrDraft(row, result, month) {
   if (result.amount == null) problems.push('Chưa đọc rõ số tiền.');
   const cycleWarning = !result.cycleStart ? 'Chưa đọc rõ kỳ cước.' : result.cycleStart !== month ? `Kỳ cước ${getPeriodMonthTitle(result.cycleStart)} khác kỳ đang chọn.` : '';
   if (cycleWarning) problems.push(cycleWarning);
-  row.ocr = { ...result, roomId: match.roomId || '', check: !!(cycleWarning || result.conflicts.length || (match.roomId && !match.ctx)), note: problems.join(' ') };
+  row.ocr = { ...result, roomId: match.roomId || '', check: !!problems.length, note: problems.join(' ') };
   row.ackOcr = false;
   if (!row.roomId && match.ctx && !cycleWarning) {
     row.roomId = match.ctx.room.id;
@@ -10782,13 +10944,25 @@ function applyEvnOcrDraft(row, result, month) {
   if (!String(row.amountInput ?? '').trim() && result.amount != null) row.amountInput = String(result.amount);
 }
 
+function getEvnOcrBlock(row, rooms = appData.rooms) {
+  if (!row.ocr) return '';
+  if (row.ocr.multiple) return EVN_OCR_MULTIPLE_MESSAGE;
+  const code = normalizeEvnOcrCode(row.ocr.code);
+  if (!code) return '';
+  const matches = rooms.filter(room => normalizeEvnOcrCode(room.electricity_customer_code) === code);
+  if (matches.length > 1) return 'Mã điện trùng trong Cài đặt. Sửa cấu hình trước khi lưu.';
+  if (!matches.length) return 'Mã điện trên ảnh không khớp Cài đặt. Kiểm tra mã hoặc chọn lại ảnh.';
+  return row.roomId && row.roomId !== matches[0].id
+    ? `Sai phòng: mã điện trên ảnh thuộc P${matches[0].room_number}. Chọn đúng phòng trước khi lưu.` : '';
+}
+
 function evnOcrNeedsReview(row) {
-  return !!(row.ocr && (row.ocr.check || (row.ocr.roomId && row.roomId && row.ocr.roomId !== row.roomId)));
+  return !!(row.ocr?.check && !getEvnOcrBlock(row));
 }
 
 function getPendingEvnOcrRows() {
   return evnBatchState.rows.filter(row => row.file && row.imageState === 'ready' && row.phase !== 'saved' && !row.checkpoint
-    && (!row.roomId || !String(row.amountInput ?? '').trim()));
+    && !row.ocr?.multiple);
 }
 
 let evnOcrLibraryPromise;
@@ -10873,18 +11047,24 @@ async function runEvnBatchOcr() {
         canvas = await waitFor(makeEvnOcrCanvas(row.file), 15000);
       } catch (error) {
         if (job.stopped || !stillSameMonth()) throw error;
-        row.ocr = { note: 'Không đọc được ảnh này. Hãy nhập tay hoặc chọn ảnh khác.' };
+        row.ocr = { check: true, note: 'Không đọc được ảnh này. Hãy nhập tay hoặc chọn ảnh khác.' };
+        row.ackOcr = false;
         completed++;
         continue;
       }
       try {
+        if (canvas.height / canvas.width >= EVN_OCR_MAX_ASPECT) {
+          applyEvnOcrDraft(row, { multiple: true }, month);
+          completed++;
+          continue;
+        }
         const readings = [];
         for (const mode of ['3', '11']) {
           await waitFor(worker.setParameters({ tessedit_pageseg_mode: mode, preserve_interword_spaces: '1' }));
           const { data } = await waitFor(worker.recognize(canvas, {}, { text: true, blocks: true }));
           if (data.confidence >= 65) readings.push(parseEvnOcrText(data.text), parseEvnOcrText(getEvnOcrLayoutText(data.blocks)));
           const parsed = mergeEvnOcrReadings(readings);
-          if (parsed.code && parsed.amount != null && parsed.cycleStart && !parsed.conflicts.length) break;
+          if (parsed.multiple || (parsed.code && parsed.amount != null && parsed.cycleStart && !parsed.conflicts.length)) break;
         }
         if (!stillSameMonth()) throw new Error('Đã đổi kỳ. Không điền kết quả sang kỳ khác.');
         applyEvnOcrDraft(row, mergeEvnOcrReadings(readings), month);
@@ -10894,7 +11074,7 @@ async function runEvnBatchOcr() {
         canvas.height = 0;
       }
     }
-    const assigned = rows.filter(row => row.roomId && String(row.amountInput ?? '').trim() && !evnOcrNeedsReview(row)).length;
+    const assigned = rows.filter(row => row.roomId && String(row.amountInput ?? '').trim() && !getEvnOcrBlock(row) && !evnOcrNeedsReview(row)).length;
     evnBatchState.ocrNotice = `Đã đọc ${completed}/${rows.length} ảnh. ${assigned} ảnh có phòng và tiền; kiểm tra trước khi lưu.`;
   } catch (error) {
     evnBatchState.ocrNotice = `${error?.message || 'Không đọc được ảnh.'} Đã xử lý ${completed}/${rows.length} ảnh; có thể nhập tay các dòng còn thiếu.`;
@@ -10953,11 +11133,14 @@ function validateEvnBatchRow(row, rows = evnBatchState.rows, month = evnBatchSta
   if (row.roomId && rows.some(item => item !== row && item.roomId === row.roomId)) errors.push('Hai ảnh đang chọn cùng một phòng. Bỏ một ảnh hoặc đổi phòng.');
   if (!parsed.valid) errors.push(parsed.message);
   if (row.ocr && parsed.keep) errors.push('Nhập số tiền điện cho ảnh đã đọc.');
-  if (evnOcrNeedsReview(row) && !row.ackOcr) errors.push('Cần đối chiếu lại kết quả đọc ảnh.');
+  const ocrBlock = row.ocr ? getEvnOcrBlock(row) : '';
+  const ocrReview = evnOcrNeedsReview(row) && !row.ackOcr;
+  if (ocrBlock) errors.unshift(ocrBlock);
+  if (ocrReview) errors.unshift('Cần đối chiếu lại kết quả đọc ảnh.');
   if (parsed.valid && (!Number.isSafeInteger(amount) || amount < 0)) errors.push('Tiền điện đang lưu không hợp lệ, kiểm tra lại phòng này.');
   if (oldUrl && row.ackImage !== oldUrl) errors.push('Cần xác nhận thay ảnh cũ.');
   if (needsAmount && row.ackAmount !== amount) errors.push('Cần xác nhận tiền điện ngoài ngưỡng.');
-  return { errors, amount, keep: !!parsed.keep, oldUrl, needsAmount, ctx };
+  return { errors, amount, keep: !!parsed.keep, oldUrl, needsAmount, ctx, ocrBlock, ocrReview };
 }
 
 function releaseEvnBatchPreview(row) {
@@ -10990,6 +11173,9 @@ function ensureEvnBatchPreview(row) {
       if (!readable) {
         releaseEvnBatchPreview(row);
         if (element) { element.removeAttribute('src'); element.hidden = true; }
+      } else if (probe.naturalHeight / probe.naturalWidth >= EVN_OCR_MAX_ASPECT) {
+        row.ocr = { multiple: true, note: EVN_OCR_MULTIPLE_MESSAGE };
+        row.ackOcr = false;
       }
       refreshEvnBatchFeedback();
     };
@@ -11095,7 +11281,7 @@ function getEvnBatchFeedback(row, validation) {
   if (row.phase === 'saving') return { kind: 'warning', text: 'Đang lưu và kiểm tra lại...' };
   if (row.phase === 'uncertain') return { kind: 'warning', text: 'Chưa chắc, kiểm tra lại phòng này. ' + row.message };
   if (row.phase === 'error') return { kind: 'error', text: 'Chưa lưu: ' + row.message };
-  if (validation.errors.length) return { kind: row.imageState === 'failed' ? 'error' : 'warning', text: validation.errors.join(' ') };
+  if (validation.errors.length) return { kind: row.imageState === 'failed' || validation.ocrBlock || validation.ocrReview ? 'error' : 'warning', text: validation.errors.join(' ') };
   return { kind: 'success', text: validation.keep ? `Sẵn sàng. Giữ nguyên ${fmt(validation.amount)} đang lưu.` : `Sẵn sàng: ${fmt(validation.amount)}.` };
 }
 
@@ -11179,8 +11365,8 @@ function renderEvnBatch() {
       </div>
       <div class="evn-batch-feedback">
         <div class="evn-batch-message" id="evnBatchMessage-${row.id}" role="status"></div>
-        ${row.ocr ? `<div class="evn-batch-ocr-detail">${esc([row.ocr.code, row.ocr.amount == null ? '' : fmt(row.ocr.amount), row.ocr.cycleStart ? getPeriodMonthTitle(row.ocr.cycleStart) : '', row.ocr.note].filter(Boolean).join(' · '))}</div>
-        <label class="evn-batch-ack" id="evnBatchOcrLabel-${row.id}" hidden><input type="checkbox" id="evnBatchOcrAck-${row.id}" onchange="updateEvnBatchRow(${row.id},'ackOcr',this.checked)"><span>Đã đối chiếu ảnh, phòng, tiền và kỳ.</span></label>` : ''}
+        ${row.ocr ? `<div class="evn-batch-ocr-detail${row.ocr.note ? ' evn-batch-error' : ''}">${esc([row.ocr.code, row.ocr.amount == null ? '' : fmt(row.ocr.amount), row.ocr.cycleStart ? getPeriodMonthTitle(row.ocr.cycleStart) : '', row.ocr.note].filter(Boolean).join(' · '))}</div>` : ''}
+        <label class="evn-batch-ack" id="evnBatchOcrLabel-${row.id}" hidden><input type="checkbox" id="evnBatchOcrAck-${row.id}" onchange="updateEvnBatchRow(${row.id},'ackOcr',this.checked)"><span>Đã đối chiếu ảnh, phòng, tiền và kỳ.</span></label>
         <label class="evn-batch-ack" id="evnBatchReplaceLabel-${row.id}" hidden><input type="checkbox" id="evnBatchReplace-${row.id}" onchange="updateEvnBatchRow(${row.id},'ackImage',this.checked)"><span>Đã có ảnh, lưu sẽ thay ảnh cũ. Đồng ý thay.</span></label>
         <label class="evn-batch-ack" id="evnBatchAmountLabel-${row.id}" hidden><input type="checkbox" id="evnBatchAmountAck-${row.id}" onchange="updateEvnBatchRow(${row.id},'ackAmount',this.checked)"><span id="evnBatchAmountText-${row.id}"></span></label>
       </div>
@@ -11307,6 +11493,12 @@ async function saveEvnBatchRow(row, month, confirmedAmount) {
   const validation = validateEvnBatchRow(row);
   if (validation.errors.length) throw new Error(validation.errors.join(' '));
   if (validation.amount !== confirmedAmount) throw new Error('Tiền điện đang lưu đã đổi. Kiểm tra rồi xác nhận lại.');
+  if (row.ocr?.code) {
+    const { data: configured, error } = await sb.from('rooms').select('id,room_number,electricity_customer_code');
+    if (error || !Array.isArray(configured)) throw new Error('Không kiểm tra lại được mã điện trong Cài đặt. Chưa lưu.');
+    const problem = getEvnOcrBlock(row, configured);
+    if (problem) throw new Error(problem);
+  }
   if (month !== getSelectedBillingCycleStart()) throw new Error('Kỳ đã đổi, chọn lại ảnh.');
   const input = document.getElementById(`bEvn-${row.roomId}`);
   const money = document.getElementById(`bElec-${row.roomId}`);
@@ -11565,6 +11757,8 @@ async function loadBillingMonth() {
     if (!tenant && !hasHistoricalData) return null;
     const previousReading = tenant?.persisted_tenant_id ? await getPreviousReading(tenant.persisted_tenant_id, month) : null;
     const persistedTenantId = tenant?.persisted_tenant_id || tenant?.id || '';
+    const commonElectric = tenant && canUseCommonElectricDeduction(room, month)
+      ? getCommonElectricDeductionDefaults(bill, month, billsRes.error ? null : await fetchCommonElectricHistory(room.id)) : null;
     return {
       room,
       month,
@@ -11573,6 +11767,7 @@ async function loadBillingMonth() {
       reading: cycleReading,
       displayReading,
       tenant,
+      commonElectric,
       waterResetPair: getWaterMeterResetPair(billingMeterResets, room.id, persistedTenantId, month),
       previousReading,
       activeTenant: getTenantForRoom(room.id),
@@ -11597,7 +11792,7 @@ async function loadBillingMonth() {
     const wifiAmt = (tenant.has_wifi_override !== null ? tenant.has_wifi_override : room.has_wifi) ? (appData.settings?.wifi_price || 60000) : 0;
     const trashFee = bill?.trash_fee ?? getTrashFeeDefault();
     const deduction = bill?.deduction_amount || 0;
-    const commonElectricDefaults = canUseCommonElectricDeduction(room, month) ? getCommonElectricDeductionDefaults(bill) : null;
+    const commonElectricDefaults = ctx.commonElectric;
     const otherDeduction = getOtherDeductionAmountFromBill(bill, commonElectricDefaults);
     const deductionDisplay = otherDeduction > 0 ? otherDeduction : '';
     const elecAmount = bill?.electricity_amount || 0;
@@ -11637,6 +11832,7 @@ async function loadBillingMonth() {
             <div class="billing-room-title">
               <span class="collection-room">P${esc(room.room_number)}</span>
               <span class="billing-room-name">${esc(tenant.full_name)}</span>
+              ${commonElectricDefaults && (!commonElectricDefaults.saved || commonElectricDefaults.missing.length) && !commonElectricDefaults.coveredBy ? '<span class="common-electric-header-warning">Thiếu chốt điện chung</span>' : ''}
               <span class="billing-state-chip ${isPaidLocked ? 'locked' : 'editable'}">${isPaidLocked ? 'Đã thu • khóa' : 'Đang mở'}</span>
               <span id="bHeaderStatus-${esc(room.id)}">${billingUiBadge(uiStatus)}</span>
             </div>
@@ -11729,30 +11925,9 @@ async function loadBillingMonth() {
                   </div>
                   <div class="form-group">
                     <label>Ghi chú khấu trừ</label>
-                    <input type="text" class="form-input" id="bDeductNote-${esc(room.id)}" value="${esc(bill?.deduction_note ?? '')}" placeholder="Ví dụ: giảm giá hỗ trợ, hoàn tiền..." oninput="saveBillingDraft(${jsArg(room.id)},${jsArg(month)})" ${lockDisabledAttr}>
+                    <input type="text" class="form-input" id="bDeductNote-${esc(room.id)}" value="${esc(commonElectricDefaults?.saved ? getCommonElectricFreeNote(bill?.deduction_note) : bill?.deduction_note ?? '')}" placeholder="Ví dụ: giảm giá hỗ trợ, hoàn tiền..." oninput="saveBillingDraft(${jsArg(room.id)},${jsArg(month)})" ${lockDisabledAttr}>
                   </div>
-                  ${commonElectricDefaults ? `
-                    <div class="common-electric-helper">
-                      <div class="common-electric-title">Điện dùng chung P9</div>
-                      <input type="hidden" id="bCommonElecAmount-${esc(room.id)}" value="${esc(commonElectricDefaults.amount || 0)}">
-                      <div class="common-electric-grid">
-                        <div class="form-group">
-                          <label>Số cũ</label>
-                          <input type="number" class="form-input" id="bCommonElecPrev-${esc(room.id)}" value="${esc(commonElectricDefaults.previous)}" oninput="previewCommonElectricDeduction(${jsArg(room.id)})" ${lockDisabledAttr}>
-                        </div>
-                        <div class="form-group">
-                          <label>Số mới</label>
-                          <input type="number" class="form-input" id="bCommonElecCur-${esc(room.id)}" value="${esc(commonElectricDefaults.current)}" placeholder="Nhập số cuối tháng" oninput="previewCommonElectricDeduction(${jsArg(room.id)})" ${lockDisabledAttr}>
-                        </div>
-                        <div class="form-group">
-                          <label>Đơn giá</label>
-                          <input type="text" inputmode="numeric" class="form-input" id="bCommonElecPrice-${esc(room.id)}" value="${esc(commonElectricDefaults.price)}" oninput="previewCommonElectricDeduction(${jsArg(room.id)})" ${lockDisabledAttr}>
-                        </div>
-                      </div>
-                      <button class="btn btn-outline btn-sm" type="button" onclick="applyCommonElectricDeduction(${jsArg(room.id)},${jsArg(month)})" ${lockDisabledAttr}>Cộng vào khấu trừ</button>
-                      <div class="common-electric-preview" id="bCommonElecPreview-${esc(room.id)}">${commonElectricDefaults.amount ? `Đang tính điện chung: ${fmt(commonElectricDefaults.amount)}` : 'Nhập số mới để tính khấu trừ điện/camera chung.'}</div>
-                    </div>
-                  ` : ''}
+                  ${commonElectricDefaults ? renderCommonElectricDeductionForm(room.id, commonElectricDefaults, lockDisabledAttr, bill) : ''}
                 </div>
               </div>
               <div class="form-group" style="margin-bottom:0">
@@ -11797,6 +11972,7 @@ async function loadBillingMonth() {
     if (!ctx.isPaidLocked && canEditBilling) {
       loadBillingDraft(ctx.room.id, month);
     }
+    if (ctx.commonElectric) previewCommonElectricDeduction(ctx.room.id);
     calcBillRoom(ctx.room.id);
     renderBillingEvnPreview(ctx.room.id, ctx.bill?.evn_bill_image_url || '', ctx.tenant?.persisted_tenant_id || ctx.tenant?.id || '', month);
   });
@@ -11930,6 +12106,11 @@ async function saveBillRoom(roomId, tenantId, month) {
   const editable = await assertRoomMonthEditable(roomId, month, 'lưu lại bill');
   if (!editable) return;
   const room = appData.rooms.find(r => r.id === roomId);
+  const p9Ctx = canUseCommonElectricDeduction(room, month) ? window._billingMonthContextMap?.[roomId] : null;
+  if (canUseCommonElectricDeduction(room, month) && (!p9Ctx?.commonElectric || p9Ctx.month !== month || p9Ctx.tenant?.persisted_tenant_id !== tenantId || month !== getSelectedBillingCycleStart())) {
+    toast('Form P9 không còn đúng kỳ hoặc khách. Tải lại dữ liệu trước khi lưu.', 'warning');
+    return;
+  }
   const tenant = await fetchTenantById(tenantId) || getTenantForRoom(roomId);
   if (!tenant) {
     toast('Không tìm thấy hồ sơ tenant của kỳ này để lưu bill.', 'warning');
@@ -11978,7 +12159,12 @@ async function saveBillRoom(roomId, tenantId, month) {
   const elec = readMoneyInputValue(`bElec-${roomId}`);
   const extra = readMoneyInputValue(`bExtra-${roomId}`);
   const otherDeduct = readMoneyInputValue(`bDeduct-${roomId}`);
-  const commonElecDeduct = readMoneyInputValue(`bCommonElecAmount-${roomId}`);
+  const p9Plan = p9Ctx ? getCommonElectricSavePlan(roomId, p9Ctx, document.getElementById(`bDeductNote-${roomId}`).value) : null;
+  if (p9Plan && !p9Plan.ok) {
+    toast(p9Plan.message, 'warning');
+    return;
+  }
+  const commonElecDeduct = p9Plan?.amount ?? readMoneyInputValue(`bCommonElecAmount-${roomId}`);
   const deduct = otherDeduct + commonElecDeduct;
   if (hasNegativeMoneyInput([elec, extra, otherDeduct, commonElecDeduct])) {
     toast('Tiền điện, phụ phí và khấu trừ không được âm.', 'warning');
@@ -11992,12 +12178,30 @@ async function saveBillRoom(roomId, tenantId, month) {
     keepVisibleMs: 800
   }, async () => {
     const total = roomPrice + hotAmt + coldAmt + elec + wifiAmt + trash + extra - deduct;
-    const existingBillRes = await sb.from('monthly_bills').select('status,evn_bill_image_url').eq('tenant_id', tenantId).eq('billing_month', month).maybeSingle();
+    const existingBillRes = await sb.from('monthly_bills').select(p9Plan ? 'status,evn_bill_image_url,deduction_note,deduction_amount' : 'status,evn_bill_image_url').eq('tenant_id', tenantId).eq('billing_month', month).maybeSingle();
     if (existingBillRes.error) {
       toast('Không kiểm tra được bill cũ: ' + existingBillRes.error.message, 'error');
       return;
     }
     const existingBill = existingBillRes.data || null;
+    if (p9Plan) {
+      if (existingBill?.status === 'paid' || (existingBill?.deduction_note || '') !== (p9Ctx.bill?.deduction_note || '') ||
+        Number(existingBill?.deduction_amount || 0) !== Number(p9Ctx.bill?.deduction_amount || 0)) {
+        toast('Bill P9 đã đổi hoặc đã thu tiền. Tải lại dữ liệu, chưa lưu gì.', 'warning');
+        return;
+      }
+      if (p9Plan.applied) {
+        const fresh = getCommonElectricDeductionDefaults(existingBill, month, await fetchCommonElectricHistory(roomId));
+        if (fresh.blocked || fresh.draftKey !== p9Ctx.commonElectric.draftKey) {
+          toast(fresh.blocked || 'Mốc điện P9 đã đổi. Tải lại dữ liệu rồi xác nhận lại.', 'warning');
+          return;
+        }
+      }
+      if (month !== getSelectedBillingCycleStart() || window._billingMonthContextMap?.[roomId] !== p9Ctx) {
+        toast('Form P9 đã đổi trong lúc kiểm tra. Chưa lưu gì.', 'warning');
+        return;
+      }
+    }
     const clearEvn = document.getElementById(`bClearEvn-${roomId}`)?.value === '1';
 
     let evnUrl = null;
@@ -12026,7 +12230,7 @@ async function saveBillRoom(roomId, tenantId, month) {
       status: existingBill?.status === 'paid' ? 'paid' : (isWaitingForWater ? 'water_requested' : 'billed'),
       trash_fee: trash,
       deduction_amount: deduct,
-      deduction_note: document.getElementById(`bDeductNote-${roomId}`).value
+      deduction_note: p9Plan?.note ?? document.getElementById(`bDeductNote-${roomId}`).value
     };
     if (evnUrl) billData.evn_bill_image_url = evnUrl;
     else if (clearEvn) billData.evn_bill_image_url = null;
